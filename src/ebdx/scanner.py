@@ -6,7 +6,10 @@ for indexing into the database.
 """
 
 import time
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -89,12 +92,85 @@ def _index_timestamp() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-class _PendingBook(NamedTuple):
-    """One book that has been read and is waiting to be stored."""
+class _Reading(NamedTuple):
+    """What reading one file found, before anything is stored or counted.
+
+    ``problem`` says why the file cannot be indexed. Without one, ``metadata``
+    is ``None`` when the stored record is already current.
+    """
 
     path: Path
-    metadata: dict
+    resolved: str
     facts: FileStats
+    metadata: dict | None = None
+    problem: str | None = None
+
+
+def _file_version(path: Path) -> tuple[int, int, int] | None:
+    """Identify the version of a file on disk, without reading its contents."""
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return found.st_size, found.st_mtime_ns, found.st_ino
+
+
+def _read_file(path: Path, saved_facts: dict[str, FileStats]) -> _Reading:
+    """Read one file's facts and, unless its record is current, its metadata.
+
+    Runs on worker threads, so it must not touch the database, and it reports
+    a file it cannot read rather than raising.
+    """
+    from ebdx.extractor import extract_metadata
+
+    resolved = str(path)
+    facts = FileStats(None, None, None)
+    try:
+        resolved = str(path.resolve())
+        version = _file_version(path)
+        facts = get_file_stats(path)
+        if _facts_match(saved_facts.get(resolved), facts):
+            return _Reading(path, resolved, facts)
+
+        metadata = extract_metadata(path)
+        if metadata is None:
+            problem = f"No metadata found for {path}"
+        elif _file_version(path) != version:
+            # Metadata and facts must describe the same file version. A change
+            # partway through would otherwise save one version's metadata with
+            # another's facts, allowing a later scan to incorrectly skip it.
+            problem = f"File changed while reading {path}; deferring indexing"
+        else:
+            return _Reading(path, resolved, facts, metadata)
+    except Exception as e:
+        problem = f"Error reading {path}: {e}"
+    return _Reading(path, resolved, facts, problem=problem)
+
+
+def _read_files(
+    paths: Sequence[Path], read: Callable[[Path], _Reading], jobs: int
+) -> Iterator[_Reading]:
+    """Yield a reading for each path, in order, using ``jobs`` threads.
+
+    Threads suffice because hashing, nearly all of the work, releases the GIL.
+    Only a few files are read ahead of the one being yielded, so closing the
+    iterator early abandons little.
+    """
+    if jobs == 1:
+        yield from map(read, paths)
+        return
+
+    ahead: deque[Future[_Reading]] = deque()
+    executor = ThreadPoolExecutor(max_workers=jobs)
+    try:
+        for path in paths:
+            ahead.append(executor.submit(read, path))
+            if len(ahead) >= 2 * jobs:
+                yield ahead.popleft().result()
+        while ahead:
+            yield ahead.popleft().result()
+    finally:
+        executor.shutdown(cancel_futures=True)
 
 
 class _BookWriter:
@@ -112,18 +188,18 @@ class _BookWriter:
         self._db = db
         self._stats = stats
         self._saved_facts = saved_facts
-        self._pending: dict[str, _PendingBook] = {}
+        self._pending: dict[str, _Reading] = {}
         self._oldest = 0.0
 
     def is_pending(self, resolved: str) -> bool:
         """Whether a book at this path is waiting to be stored."""
         return resolved in self._pending
 
-    def add(self, resolved: str, book: _PendingBook) -> None:
+    def add(self, book: _Reading) -> None:
         """Queue one book, writing the batch if it is now full or old enough."""
         if not self._pending:
             self._oldest = time.monotonic()
-        self._pending[resolved] = book
+        self._pending[book.resolved] = book
         if len(self._pending) >= _BATCH_SIZE or time.monotonic() - self._oldest >= _BATCH_SECONDS:
             self.flush()
 
@@ -147,7 +223,7 @@ class _BookWriter:
                             saved = save_book(
                                 self._db,
                                 {
-                                    **book.metadata,
+                                    **(book.metadata or {}),
                                     "path": resolved,
                                     "file_size": book.facts.size,
                                     "file_mtime": book.facts.mtime,
@@ -187,6 +263,7 @@ def scan_and_index(
     console: Console | None = None,
     *,
     show_progress: bool = False,
+    jobs: int = 1,
 ) -> dict:
     """Scan a directory for EPUBs, extract metadata, and index into the database.
 
@@ -205,6 +282,10 @@ def scan_and_index(
             corrupted by the first warning. It renders only when the diagnostic
             stream is a terminal, so turning it on costs a redirected run
             nothing.
+        jobs: How many files to read at once. More than one helps on an SSD;
+            on a spinning disk the extra seeking makes it slower, so the
+            default is one. Writes always happen on the calling thread, in the
+            order the files were found.
 
     Returns:
         A dictionary with per-run counts: ``total`` files found, ``indexed``
@@ -213,8 +294,6 @@ def scan_and_index(
         because they could not be read, changed while being read, or could
         not be stored.
     """
-    from ebdx.extractor import extract_metadata
-
     if console is None:
         console = Console()
 
@@ -232,47 +311,29 @@ def scan_and_index(
         saved_facts = _saved_file_facts(db)
 
     writer = _BookWriter(db, stats, saved_facts)
-    with file_progress(
-        epub_files,
-        "Extracting metadata",
-        enabled=show_progress,
-    ) as tracked:
+    readings = _read_files(epub_files, lambda path: _read_file(path, saved_facts), jobs)
+    with (
+        closing(readings),
+        file_progress(epub_files, "Extracting metadata", enabled=show_progress) as tracked,
+    ):
         try:
-            for epub_path in tracked:
-                resolved = str(epub_path.resolve())
-                if writer.is_pending(resolved):
+            for _, reading in zip(tracked, readings, strict=True):
+                if writer.is_pending(reading.resolved):
                     # Another path to a book still in the batch. Store it now,
                     # so this one is compared with what was really saved.
                     writer.flush()
 
-                file_stats = get_file_stats(epub_path)
-                if _facts_match(saved_facts.get(resolved), file_stats):
+                if reading.problem is not None:
+                    # A file this run could not read is a warning -- expected in
+                    # a messy library, and --quiet is meant to hide it.
+                    logger.warning(reading.problem)
+                    stats["failed"] += 1
+                elif reading.metadata is None or _facts_match(
+                    saved_facts.get(reading.resolved), reading.facts
+                ):
                     stats["skipped"] += 1
-                    continue
-
-                # A file this run could not read is a warning -- expected in a
-                # messy library, and --quiet is meant to hide it.
-                try:
-                    metadata = extract_metadata(epub_path)
-                except Exception as e:
-                    logger.warning(f"Error reading {epub_path}: {e}")
-                    stats["failed"] += 1
-                    continue
-
-                if metadata is None:
-                    logger.warning(f"No metadata found for {epub_path}")
-                    stats["failed"] += 1
-                    continue
-
-                # Metadata and facts must describe the same file version.  A
-                # change during extraction would otherwise save new metadata with
-                # the old facts, allowing a later scan to incorrectly skip it.
-                if get_file_stats(epub_path) != file_stats:
-                    logger.warning(f"File changed while reading {epub_path}; deferring indexing")
-                    stats["failed"] += 1
-                    continue
-
-                writer.add(resolved, _PendingBook(epub_path, metadata, file_stats))
+                else:
+                    writer.add(reading)
         finally:
             # Also on the way out of an interrupted run, so that the books it
             # had already read are kept.
@@ -287,6 +348,7 @@ def plan_index(
     console: Console | None = None,
     *,
     show_progress: bool = False,
+    jobs: int = 1,
 ) -> dict:
     """Report what :func:`scan_and_index` would do, without writing anything.
 
@@ -301,7 +363,6 @@ def plan_index(
     :func:`scan_and_index` for what ``show_progress`` means.
     """
     from ebdx.db import UnindexableDatabaseError, plan_mode
-    from ebdx.extractor import extract_metadata
 
     if console is None:
         console = Console()
@@ -340,39 +401,25 @@ def plan_index(
         if {"file_size", "file_mtime", "content_hash"} <= set(db["books"].columns_dict):
             saved_facts = _saved_file_facts(db)
 
-    with file_progress(
-        epub_files,
-        "Extracting metadata",
-        enabled=show_progress,
-    ) as tracked:
-        for epub_path in tracked:
-            try:
-                resolved = str(epub_path.resolve())
-                file_stats = get_file_stats(epub_path)
-                if _facts_match(saved_facts.get(resolved), file_stats):
-                    stats["skipped"] += 1
-                    continue
-
-                metadata = extract_metadata(epub_path)
-                if metadata is None:
-                    logger.warning(f"No metadata found for {epub_path}")
-                    stats["failed"] += 1
-                    continue
-                # The real run defers a file that changed during extraction.
-                if get_file_stats(epub_path) != file_stats:
-                    logger.warning(f"File changed while reading {epub_path}; would defer indexing")
-                    stats["failed"] += 1
-                    continue
-                # save_book resolves before keying, so classify against the same form.
-                stats["updated" if resolved in known_paths else "indexed"] += 1
-                # Counted as known from here on: a real run has written this
-                # path by now, so a later file resolving to it -- a symlink
-                # beside its target, say -- is an update rather than a second
-                # insert.
-                known_paths.add(resolved)
-                saved_facts[resolved] = file_stats
-            except Exception as e:
-                logger.warning(f"Error processing {epub_path}: {e}")
+    readings = _read_files(epub_files, lambda path: _read_file(path, saved_facts), jobs)
+    with (
+        closing(readings),
+        file_progress(epub_files, "Extracting metadata", enabled=show_progress) as tracked,
+    ):
+        for _, reading in zip(tracked, readings, strict=True):
+            if reading.problem is not None:
+                logger.warning(reading.problem)
                 stats["failed"] += 1
+            elif reading.metadata is None or _facts_match(
+                saved_facts.get(reading.resolved), reading.facts
+            ):
+                stats["skipped"] += 1
+            else:
+                stats["updated" if reading.resolved in known_paths else "indexed"] += 1
+                # Known, and current, from here on: a real run has stored this
+                # path by now, so a later file resolving to it -- a symlink
+                # beside its target, say -- is not a second insert.
+                known_paths.add(reading.resolved)
+                saved_facts[reading.resolved] = reading.facts
 
     return stats

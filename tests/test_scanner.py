@@ -461,6 +461,21 @@ def _fail_to_save(monkeypatch, title, *, before_raising=lambda db: None):
     monkeypatch.setattr(ebdx_db, "save_book", failing)
 
 
+def _count_hashes(monkeypatch):
+    """Record the name of every file whose contents are hashed."""
+    from ebdx.utils import file_stats
+
+    compute_sha256 = file_stats._compute_sha256
+    hashed = []
+
+    def counting(path):
+        hashed.append(path.name)
+        return compute_sha256(path)
+
+    monkeypatch.setattr(file_stats, "_compute_sha256", counting)
+    return hashed
+
+
 def _stored_titles(db_path):
     """The titles a separate connection can see, so only committed ones."""
     with contextlib.closing(sqlite3.connect(db_path)) as conn:
@@ -541,6 +556,55 @@ def test_an_interrupted_run_keeps_the_books_already_read(tmp_path, make_epub, mo
         scan_and_index(tmp_path / "library", get_database(db_path))
 
     assert _stored_titles(db_path) == {"Book 0", "Book 1"}
+
+
+# --- reading files -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("jobs", [1, 3])
+def test_the_thread_count_does_not_change_the_result(tmp_path, make_epub, make_corrupt_epub, jobs):
+    """Same counts and same storage order, and the dry run agrees with both."""
+    _make_books(make_epub, 12)
+    make_corrupt_epub("library/book5x.epub")
+    library = tmp_path / "library"
+    (library / "link.epub").symlink_to(library / "book0.epub")
+    expected = {"total": 14, "indexed": 12, "updated": 0, "skipped": 1, "failed": 1}
+
+    assert plan_index(library, None, jobs=jobs) == expected
+    db = get_database(tmp_path / "ebdx.db")
+    assert scan_and_index(library, db, jobs=jobs) == expected
+
+    stored = [row["path"] for row in db["books"].rows_where(order_by="id")]
+    assert stored == sorted(stored)
+
+
+def test_an_interrupted_threaded_run_keeps_the_books_already_read(tmp_path, make_epub, monkeypatch):
+    _make_books(make_epub, 9)
+    db_path = tmp_path / "ebdx.db"
+
+    import ebdx.extractor as extractor
+
+    extract_metadata = extractor.extract_metadata
+
+    def interrupted(path):
+        if path.name == "book6.epub":
+            raise KeyboardInterrupt
+        return extract_metadata(path)
+
+    monkeypatch.setattr(extractor, "extract_metadata", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        scan_and_index(tmp_path / "library", get_database(db_path), jobs=2)
+
+    assert _stored_titles(db_path) == {f"Book {i}" for i in range(6)}
+
+
+def test_a_new_file_is_hashed_once(tmp_path, make_epub, monkeypatch):
+    make_epub("library/a.epub", title="A", author="AA")
+    hashed = _count_hashes(monkeypatch)
+
+    scan_and_index(tmp_path / "library", get_database(tmp_path / "ebdx.db"))
+
+    assert hashed == ["a.epub"]
 
 
 # --- progress display --------------------------------------------------------

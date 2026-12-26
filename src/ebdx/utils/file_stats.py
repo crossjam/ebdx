@@ -47,18 +47,7 @@ def get_file_stats(file_path: Path) -> FileStats:
     return FileStats(size=size, mtime=mtime, content_hash=content_hash)
 
 
-def _compute_sha256(file_path: Path, chunk_size: int = 8192) -> str:
-    """Compute SHA-256 hash of a file.
-
-    Args:
-        file_path: Path to the file to hash.
-        chunk_size: Size of chunks to read at a time.
-
-    Returns:
-        SHA-256 hash as hexadecimal string.
-    """
-    hasher = hashlib.sha256()
+def _compute_sha256(file_path: Path) -> str:
+    """Compute the SHA-256 hash of a file, as a lowercase hexadecimal string."""
     with file_path.open("rb") as f:
-        while chunk := f.read(chunk_size):
-            hasher.update(chunk)
-    return hasher.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
