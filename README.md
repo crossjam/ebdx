@@ -113,7 +113,14 @@ By default only warnings and errors are logged.
 Command results are printed regardless.
 
 `index`, `search`, and `schema` accept `-d/--database PATH` to use a database other than
-the default. `discover` and `search` take `-l/--limit N` (default 20); zero lists
+the default.
+`index` creates a new database only if its name ends in `.db`, `.sqlite`, or `.sqlite3`,
+so that a typo such as `-dune`, which means `-d une`, does not leave a stray file.
+A database that already exists is opened whatever it is called.
+An argument that begins with a dash is read as an option; put `--` before it to use it as
+text, as in `ebdx index -- -books`.
+
+`discover` and `search` take `-l/--limit N` (default 20); zero lists
 everything, and negative limits are rejected.
 The same limit applies in every format.
 Truncated tables report how many rows are shown and the total found.
