@@ -22,8 +22,8 @@ from ebdx.progress import file_progress, short_name, walk_progress
 from ebdx.utils.file_stats import FileStats, get_file_stats
 
 # Books are written in batches because committing each one separately costs far
-# more than storing it. A batch is also flushed once it has been held this many
-# seconds, so on a slow disk a crash loses little work.
+# more than storing it. A batch held for this many seconds is also flushed, once
+# the file being read is done, so on a slow disk a crash loses little work.
 _BATCH_SIZE = 100
 _BATCH_SECONDS = 5.0
 
@@ -217,12 +217,21 @@ class _BookWriter:
             self.flush()
 
     def flush(self) -> None:
-        """Write every queued book, isolating each one's failure from the rest."""
-        from ebdx.db import refresh_file_facts, save_book
-
+        """Write every queued book, even if interrupted partway through."""
         batch, self._pending = self._pending, {}
         if not batch:
             return
+        try:
+            self._write(batch)
+        except BaseException:
+            # Only an interrupt gets here, and it rolled the batch back. These
+            # books have been read, so store them before letting it continue.
+            self._write(batch)
+            raise
+
+    def _write(self, batch: dict[str, _Reading]) -> None:
+        """Store one batch, isolating each book's failure from the rest."""
+        from ebdx.db import refresh_file_facts, save_book
 
         def store(resolved: str, book: _Reading) -> str:
             """Write one book and return the count it belongs to."""

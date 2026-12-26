@@ -8,6 +8,7 @@ import contextlib
 import io
 import os
 import sqlite3
+import threading
 
 import pytest
 from conftest import terminal_frames
@@ -559,6 +560,29 @@ def test_an_interrupted_run_keeps_the_books_already_read(tmp_path, make_epub, mo
     assert _stored_titles(db_path) == {"Book 0", "Book 1"}
 
 
+def test_an_interrupt_during_a_write_keeps_that_batch(tmp_path, make_epub, monkeypatch):
+    """Ctrl-C rolls the transaction back, so the batch has to be written again."""
+    _make_books(make_epub, 3)
+    db_path = tmp_path / "ebdx.db"
+
+    import ebdx.db as ebdx_db
+
+    save_book = ebdx_db.save_book
+    interrupts = iter([KeyboardInterrupt])
+
+    def interrupted_once(db, book):
+        if book["title"] == "Book 1":
+            for interrupt in interrupts:
+                raise interrupt
+        return save_book(db, book)
+
+    monkeypatch.setattr(ebdx_db, "save_book", interrupted_once)
+    with pytest.raises(KeyboardInterrupt):
+        scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert _stored_titles(db_path) == {"Book 0", "Book 1", "Book 2"}
+
+
 # --- reading files -----------------------------------------------------------
 
 
@@ -577,6 +601,24 @@ def test_the_thread_count_does_not_change_the_result(tmp_path, make_epub, make_c
 
     stored = [row["path"] for row in db["books"].rows_where(order_by="id")]
     assert stored == sorted(stored)
+
+
+def test_several_jobs_read_at_the_same_time(tmp_path, make_epub, monkeypatch):
+    _make_books(make_epub, 2)
+
+    import ebdx.extractor as extractor
+
+    extract_metadata = extractor.extract_metadata
+    both_reading = threading.Barrier(2, timeout=5)
+
+    def extract(path):
+        both_reading.wait()
+        return extract_metadata(path)
+
+    monkeypatch.setattr(extractor, "extract_metadata", extract)
+    stats = scan_and_index(tmp_path / "library", get_database(tmp_path / "ebdx.db"), jobs=2)
+
+    assert stats["indexed"] == 2
 
 
 def test_an_interrupted_threaded_run_keeps_the_books_already_read(tmp_path, make_epub, monkeypatch):
