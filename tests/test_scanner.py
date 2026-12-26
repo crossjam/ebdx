@@ -6,6 +6,7 @@ database layer, covering the path the ``ebdx index`` command takes.
 
 import contextlib
 import io
+import os
 import sqlite3
 
 import pytest
@@ -604,6 +605,95 @@ def test_a_new_file_is_hashed_once(tmp_path, make_epub, monkeypatch):
 
     scan_and_index(tmp_path / "library", get_database(tmp_path / "ebdx.db"))
 
+    assert hashed == ["a.epub"]
+
+
+def _indexed_library(tmp_path, make_epub):
+    """A library of one book that has been indexed once."""
+    path = make_epub("library/a.epub", title="A", author="AA")
+    db = get_database(tmp_path / "ebdx.db")
+    scan_and_index(tmp_path / "library", db)
+    return path, db
+
+
+def _touch(path):
+    """Change a file's modification time and nothing else."""
+    found = path.stat()
+    os.utime(path, ns=(found.st_atime_ns, found.st_mtime_ns + 5_000_000_000))
+
+
+def _change_contents_only(path):
+    """Alter one byte, keeping the size and modification time."""
+    found = path.stat()
+    contents = bytearray(path.read_bytes())
+    # Inside the last member's timestamp in the central directory, so the file
+    # stays a readable EPUB.
+    contents[contents.rindex(b"PK\x01\x02") + 12] ^= 1
+    path.write_bytes(contents)
+    os.utime(path, ns=(found.st_atime_ns, found.st_mtime_ns))
+
+
+SKIPPED = {"total": 1, "indexed": 0, "updated": 0, "skipped": 1, "failed": 0}
+UPDATED = {"total": 1, "indexed": 0, "updated": 1, "skipped": 0, "failed": 0}
+
+
+def test_an_unchanged_file_is_skipped_without_being_read(tmp_path, make_epub, monkeypatch):
+    path, db = _indexed_library(tmp_path, make_epub)
+    before = next(db["books"].rows)
+    hashed = _count_hashes(monkeypatch)
+
+    assert plan_index(path.parent, db) == SKIPPED
+    assert scan_and_index(path.parent, db) == SKIPPED
+
+    assert hashed == []
+    assert next(db["books"].rows) == before
+
+
+def test_a_touched_file_has_its_facts_refreshed_without_extraction(
+    tmp_path, make_epub, monkeypatch
+):
+    path, db = _indexed_library(tmp_path, make_epub)
+    before = next(db["books"].rows)
+    _touch(path)
+
+    import ebdx.extractor as extractor
+
+    def extraction_should_not_run(_path):
+        raise AssertionError("a touched EPUB was extracted")
+
+    monkeypatch.setattr(extractor, "extract_metadata", extraction_should_not_run)
+    hashed = _count_hashes(monkeypatch)
+
+    assert plan_index(path.parent, db) == SKIPPED
+    assert scan_and_index(path.parent, db) == SKIPPED
+    assert hashed == ["a.epub", "a.epub"]
+
+    after = next(db["books"].rows)
+    assert after["file_mtime"] != before["file_mtime"]
+    assert after == {**before, "file_mtime": after["file_mtime"]}
+
+    # The refreshed facts let the next run skip it without reading it.
+    hashed.clear()
+    assert scan_and_index(path.parent, db) == SKIPPED
+    assert hashed == []
+
+
+def test_full_mode_finds_a_change_that_size_and_mtime_hide(tmp_path, make_epub):
+    path, db = _indexed_library(tmp_path, make_epub)
+    before = next(db["books"].rows)
+    _change_contents_only(path)
+
+    assert scan_and_index(path.parent, db) == SKIPPED
+    assert plan_index(path.parent, db, full=True) == UPDATED
+    assert scan_and_index(path.parent, db, full=True) == UPDATED
+    assert next(db["books"].rows)["content_hash"] != before["content_hash"]
+
+
+def test_full_mode_hashes_an_unchanged_file_and_skips_it(tmp_path, make_epub, monkeypatch):
+    path, db = _indexed_library(tmp_path, make_epub)
+    hashed = _count_hashes(monkeypatch)
+
+    assert scan_and_index(path.parent, db, full=True) == SKIPPED
     assert hashed == ["a.epub"]
 
 

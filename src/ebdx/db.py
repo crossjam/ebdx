@@ -887,6 +887,18 @@ def save_book(db: "Database", book_data: dict) -> SavedBook:
     return result
 
 
+def refresh_file_facts(db: "Database", path: str, *, size: int | None, mtime: str | None) -> None:
+    """Record a stored book's new size and modification time, and nothing else.
+
+    For a file whose contents are unchanged. ``indexed_at`` is left alone
+    because it dates the metadata, which has not been read again.
+    """
+    with db.atomic():
+        db.execute(
+            "UPDATE books SET file_size = ?, file_mtime = ? WHERE path = ?", [size, mtime, path]
+        )
+
+
 def search_books(
     db: "Database", query: str, limit: int | None = None, *, fts: bool = False
 ) -> list[dict]:

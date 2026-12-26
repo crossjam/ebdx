@@ -27,6 +27,9 @@ from ebdx.utils.file_stats import FileStats, get_file_stats
 _BATCH_SIZE = 100
 _BATCH_SECONDS = 5.0
 
+# Files queued per thread, beyond the one the scan is waiting for.
+_READ_AHEAD = 8
+
 
 def iter_files(root: Path) -> Iterator[Path]:
     """Yield every regular file at or below ``root``, in sorted order.
@@ -77,14 +80,14 @@ def _facts_match(saved: FileStats | None, current: FileStats) -> bool:
     """Whether two complete file-fact sets prove a file is unchanged.
 
     A partial read is deliberately never trusted as a change detector. It is
-    still stored after a successful extraction so a later scan can retry it,
-    but only size, mtime, and content hash together may avoid extraction.
+    still stored after a successful extraction so a later scan can retry it.
     """
-    return (
-        saved is not None
-        and all(value is not None for value in (*saved, *current))
-        and saved == current
-    )
+    return _is_complete(saved) and saved == current
+
+
+def _is_complete(facts: FileStats | None) -> bool:
+    """Whether every fact is known, so that the set can be compared at all."""
+    return facts is not None and None not in facts
 
 
 def _index_timestamp() -> str:
@@ -96,7 +99,8 @@ class _Reading(NamedTuple):
     """What reading one file found, before anything is stored or counted.
 
     ``problem`` says why the file cannot be indexed. Without one, ``metadata``
-    is ``None`` when the stored record is already current.
+    is ``None`` when the stored metadata is already current, and ``facts``
+    may still differ from the stored ones if the file was only touched.
     """
 
     path: Path
@@ -115,8 +119,12 @@ def _file_version(path: Path) -> tuple[int, int, int] | None:
     return found.st_size, found.st_mtime_ns, found.st_ino
 
 
-def _read_file(path: Path, saved_facts: dict[str, FileStats]) -> _Reading:
+def _read_file(path: Path, saved_facts: dict[str, FileStats], *, full: bool) -> _Reading:
     """Read one file's facts and, unless its record is current, its metadata.
+
+    A file whose size and modification time match its record is taken as
+    unchanged without being opened, unless ``full`` asks for its contents to
+    be checked too.
 
     Runs on worker threads, so it must not touch the database, and it reports
     a file it cannot read rather than raising.
@@ -127,13 +135,18 @@ def _read_file(path: Path, saved_facts: dict[str, FileStats]) -> _Reading:
     facts = FileStats(None, None, None)
     try:
         resolved = str(path.resolve())
+        saved = saved_facts.get(resolved)
+        known = saved is not None and _is_complete(saved)
+        if known and not full:
+            facts = get_file_stats(path, hash_contents=False)
+            if facts[:2] == saved[:2]:
+                return _Reading(path, resolved, saved)
+
         version = _file_version(path)
         facts = get_file_stats(path)
-        if _facts_match(saved_facts.get(resolved), facts):
-            return _Reading(path, resolved, facts)
-
-        metadata = extract_metadata(path)
-        if metadata is None:
+        same_contents = known and facts.content_hash == saved.content_hash
+        metadata = None if same_contents else extract_metadata(path)
+        if metadata is None and not same_contents:
             problem = f"No metadata found for {path}"
         elif _file_version(path) != version:
             # Metadata and facts must describe the same file version. A change
@@ -153,8 +166,8 @@ def _read_files(
     """Yield a reading for each path, in order, using ``jobs`` threads.
 
     Threads suffice because hashing, nearly all of the work, releases the GIL.
-    Only a few files are read ahead of the one being yielded, so closing the
-    iterator early abandons little.
+    Reading runs a little ahead of the file being yielded, so that one large
+    book does not leave the other threads idle.
     """
     if jobs == 1:
         yield from map(read, paths)
@@ -165,7 +178,7 @@ def _read_files(
     try:
         for path in paths:
             ahead.append(executor.submit(read, path))
-            if len(ahead) >= 2 * jobs:
+            if len(ahead) >= _READ_AHEAD * jobs:
                 yield ahead.popleft().result()
         while ahead:
             yield ahead.popleft().result()
@@ -205,13 +218,32 @@ class _BookWriter:
 
     def flush(self) -> None:
         """Write every queued book, isolating each one's failure from the rest."""
-        from ebdx.db import save_book
+        from ebdx.db import refresh_file_facts, save_book
 
         batch, self._pending = self._pending, {}
         if not batch:
             return
 
-        created: dict[str, bool] = {}
+        def store(resolved: str, book: _Reading) -> str:
+            """Write one book and return the count it belongs to."""
+            size, mtime, content_hash = book.facts
+            if book.metadata is None:
+                refresh_file_facts(self._db, resolved, size=size, mtime=mtime)
+                return "skipped"
+            saved = save_book(
+                self._db,
+                {
+                    **book.metadata,
+                    "path": resolved,
+                    "file_size": size,
+                    "file_mtime": mtime,
+                    "content_hash": content_hash,
+                    "indexed_at": _index_timestamp(),
+                },
+            )
+            return "indexed" if saved.created else "updated"
+
+        outcomes: dict[str, str] = {}
         failed: dict[str, Exception] = {}
         try:
             with self._db.atomic():
@@ -220,18 +252,8 @@ class _BookWriter:
                         # Nested, so this is a savepoint: one book's failure
                         # undoes that book alone.
                         with self._db.atomic():
-                            saved = save_book(
-                                self._db,
-                                {
-                                    **(book.metadata or {}),
-                                    "path": resolved,
-                                    "file_size": book.facts.size,
-                                    "file_mtime": book.facts.mtime,
-                                    "content_hash": book.facts.content_hash,
-                                    "indexed_at": _index_timestamp(),
-                                },
-                            )
-                        created[resolved] = saved.created
+                            outcome = store(resolved, book)
+                        outcomes[resolved] = outcome
                     except Exception as e:
                         if not self._db.conn.in_transaction:
                             # Some errors, a full disk among them, make SQLite
@@ -242,7 +264,7 @@ class _BookWriter:
         except Exception as e:
             # The batch did not commit, so none of it was stored.
             failed = {resolved: failed.get(resolved, e) for resolved in batch}
-            created = {}
+            outcomes = {}
 
         # A write that fails is an error rather than a warning: the database or
         # the disk is the problem, not the book, and --quiet promises to show
@@ -250,8 +272,8 @@ class _BookWriter:
         for resolved, error in failed.items():
             logger.error(f"Failed to store {batch[resolved].path}: {error}")
             self._stats["failed"] += 1
-        for resolved, was_created in created.items():
-            self._stats["indexed" if was_created else "updated"] += 1
+        for resolved, outcome in outcomes.items():
+            self._stats[outcome] += 1
             # A second path resolving to this file (for example, a symlink)
             # sees the facts just written and can skip extraction too.
             self._saved_facts[resolved] = batch[resolved].facts
@@ -264,6 +286,7 @@ def scan_and_index(
     *,
     show_progress: bool = False,
     jobs: int = 1,
+    full: bool = False,
 ) -> dict:
     """Scan a directory for EPUBs, extract metadata, and index into the database.
 
@@ -286,13 +309,15 @@ def scan_and_index(
             on a spinning disk the extra seeking makes it slower, so the
             default is one. Writes always happen on the calling thread, in the
             order the files were found.
+        full: Whether to hash every file, rather than trusting a matching size
+            and modification time to mean it is unchanged.
 
     Returns:
         A dictionary with per-run counts: ``total`` files found, ``indexed``
         newly added, ``updated`` already present and refreshed, ``skipped``
-        unchanged since their facts were saved, and ``failed`` not indexed
-        because they could not be read, changed while being read, or could
-        not be stored.
+        whose contents are unchanged since they were saved, and ``failed``
+        not indexed because they could not be read, changed while being read,
+        or could not be stored.
     """
     if console is None:
         console = Console()
@@ -311,7 +336,7 @@ def scan_and_index(
         saved_facts = _saved_file_facts(db)
 
     writer = _BookWriter(db, stats, saved_facts)
-    readings = _read_files(epub_files, lambda path: _read_file(path, saved_facts), jobs)
+    readings = _read_files(epub_files, lambda path: _read_file(path, saved_facts, full=full), jobs)
     with (
         closing(readings),
         file_progress(epub_files, "Extracting metadata", enabled=show_progress) as tracked,
@@ -328,9 +353,7 @@ def scan_and_index(
                     # a messy library, and --quiet is meant to hide it.
                     logger.warning(reading.problem)
                     stats["failed"] += 1
-                elif reading.metadata is None or _facts_match(
-                    saved_facts.get(reading.resolved), reading.facts
-                ):
+                elif _facts_match(saved_facts.get(reading.resolved), reading.facts):
                     stats["skipped"] += 1
                 else:
                     writer.add(reading)
@@ -349,6 +372,7 @@ def plan_index(
     *,
     show_progress: bool = False,
     jobs: int = 1,
+    full: bool = False,
 ) -> dict:
     """Report what :func:`scan_and_index` would do, without writing anything.
 
@@ -401,7 +425,7 @@ def plan_index(
         if {"file_size", "file_mtime", "content_hash"} <= set(db["books"].columns_dict):
             saved_facts = _saved_file_facts(db)
 
-    readings = _read_files(epub_files, lambda path: _read_file(path, saved_facts), jobs)
+    readings = _read_files(epub_files, lambda path: _read_file(path, saved_facts, full=full), jobs)
     with (
         closing(readings),
         file_progress(epub_files, "Extracting metadata", enabled=show_progress) as tracked,

@@ -59,8 +59,8 @@ $ ebdx search Asimov
 ```
 
 Indexing is incremental.
-Running it again hashes each EPUB, then skips metadata extraction and database writes
-when its size, modification time, and content hash match the stored facts:
+Running it again skips, without opening it, every EPUB whose size and modification time
+match the stored facts:
 
 ```console
 $ ebdx index ~/books
@@ -72,6 +72,16 @@ $ ebdx index ~/books
 ```
 
 A file that cannot be read is counted under `Failed` and the run continues.
+
+An EPUB whose size or modification time has changed is hashed, and its metadata is read
+again only if the contents differ.
+A tool that rewrites a file while preserving both its size and its modification time
+hides the change from this check; `ebdx index --full` hashes every file and finds it.
+
+On an SSD, `index` reads up to four files at once.
+On a spinning disk, or one it cannot identify (network shares, ZFS, btrfs, and systems
+other than Linux), it reads one at a time, because parallel reads there are slower.
+`--jobs N` overrides the choice.
 
 ## Commands
 

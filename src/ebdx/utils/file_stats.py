@@ -15,11 +15,13 @@ class FileStats(NamedTuple):
     content_hash: str | None
 
 
-def get_file_stats(file_path: Path) -> FileStats:
+def get_file_stats(file_path: Path, *, hash_contents: bool = True) -> FileStats:
     """Get file statistics including size, modification time, and content hash.
 
     Args:
         file_path: Path to the file to stat.
+        hash_contents: Whether to read the file and hash it. Without it,
+            ``content_hash`` is ``None`` and the file is never opened.
 
     Returns:
         FileStats with size, mtime (ISO-8601 UTC), and content hash (SHA-256).
@@ -40,9 +42,9 @@ def get_file_stats(file_path: Path) -> FileStats:
         # File access failed, leave size and mtime as None
         pass
 
-    # Compute SHA-256 hash of file contents when possible.
-    with suppress(OSError):
-        content_hash = _compute_sha256(file_path)
+    if hash_contents:
+        with suppress(OSError):
+            content_hash = _compute_sha256(file_path)
 
     return FileStats(size=size, mtime=mtime, content_hash=content_hash)
 
