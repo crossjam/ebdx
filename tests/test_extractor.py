@@ -6,6 +6,7 @@ does not read Calibre's ``calibre:series`` meta) rather than the value a
 fix would produce; that fix is out of scope for this change.
 """
 
+import html
 import zipfile
 
 import pytest
@@ -131,3 +132,94 @@ def test_damaged_contents_do_not_hide_the_metadata(make_epub):
 
     assert metadata is not None
     assert (metadata["title"], metadata["author"]) == ("Dune", "Frank Herbert")
+
+
+def _epub_with(tmp_path, metadata):
+    """Write an EPUB holding only the package document, with raw metadata in it."""
+    path = tmp_path / "raw.epub"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            "META-INF/container.xml",
+            '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+            '<rootfile full-path="book.opf" media-type="application/oebps-package+xml"/>'
+            "</rootfiles></container>",
+        )
+        archive.writestr(
+            "book.opf",
+            '<package xmlns="http://www.idpf.org/2007/opf"><metadata '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+            'xmlns:opf="http://www.idpf.org/2007/opf">'
+            f"<dc:title>T</dc:title>{metadata}</metadata></package>",
+        )
+    return path
+
+
+@pytest.mark.parametrize(
+    ("metadata", "authors", "text"),
+    [
+        (
+            '<dc:creator opf:role="aut">Ann Lee</dc:creator>'
+            '<dc:creator opf:role="ill">Bo Day</dc:creator>',
+            [("Ann Lee", "aut"), ("Bo Day", "ill")],
+            "Ann Lee, Bo Day",
+        ),
+        (
+            '<dc:creator id="a">Ann Lee</dc:creator><dc:creator id="b">Bo Day</dc:creator>'
+            '<meta refines="#a" property="role" scheme="marc:relators">edt</meta>',
+            [("Ann Lee", "edt"), ("Bo Day", "")],
+            "Ann Lee, Bo Day",
+        ),
+        (
+            '<dc:creator id="a" opf:role="">Ann Lee</dc:creator>'
+            '<meta refines="#a" property="role">aut</meta>',
+            [("Ann Lee", "aut")],
+            "Ann Lee",
+        ),
+        (
+            "<dc:creator> </dc:creator><dc:creator/><dc:creator> Ann\n  Lee </dc:creator>",
+            [("Ann Lee", "")],
+            "Ann Lee",
+        ),
+        (
+            "<dc:creator>Ann Lee</dc:creator><dc:creator>Ann Lee</dc:creator>"
+            '<dc:creator opf:role="ill">Ann Lee</dc:creator>',
+            [("Ann Lee", ""), ("Ann Lee", "ill")],
+            "Ann Lee",
+        ),
+        (
+            "<dc:creator>Neff, Gina, and Dawn Nafus.</dc:creator>",
+            [("Neff, Gina, and Dawn Nafus.", "")],
+            "Neff, Gina, and Dawn Nafus.",
+        ),
+        ("", [], ""),
+    ],
+    ids=["epub2", "epub3", "blank-role", "blank-name", "repeated", "combined", "none"],
+)
+def test_every_author_is_extracted_with_a_role(tmp_path, metadata, authors, text):
+    extracted = extract_metadata(_epub_with(tmp_path, metadata))
+
+    assert extracted is not None
+    assert (extracted["authors"], extracted["author"]) == (authors, text)
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        ("Plain\n  text.", "Plain text."),
+        ("<p>One.</p><p>Two<br/>three</p>", "One. Two three"),
+        ("<p>D<b>un</b>e &amp; more</p>", "Dune & more"),
+        ("&lt;p&gt;Escaped &amp;amp; twice&lt;/p&gt;", "Escaped & twice"),
+        ("AT&amp;T", "AT&T"),
+        ("Use std::vector<int> and <stdio.h>.", "Use std::vector<int> and <stdio.h>."),
+        ('<a href="x">Link</a> if a < b', "Link if a < b"),
+    ],
+)
+def test_a_description_is_extracted_as_plain_text(tmp_path, description, expected):
+    metadata = (
+        f"<dc:description> </dc:description><dc:description>{html.escape(description)}"
+        "</dc:description><dc:description>Unused.</dc:description>"
+    )
+    extracted = extract_metadata(_epub_with(tmp_path, metadata))
+
+    assert extracted is not None
+    assert extracted["description"] == expected

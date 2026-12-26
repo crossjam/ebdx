@@ -3,7 +3,8 @@
 Index the metadata of an EPUB library into a SQLite database and search it full text.
 
 `ebdx` walks a directory of `.epub` files, reads the Dublin Core metadata out of each
-one, and stores it in SQLite with an FTS5 index over title, author, series, and tags.
+one, and stores it in SQLite with an FTS5 index over title, authors, series, tags, and
+description.
 Books are keyed by their absolute path, so re-running `index` updates rows in place
 rather than piling up duplicates.
 
@@ -85,6 +86,12 @@ hashed once.
 The SHA-256 is stored in `content_hash`, which is empty for a book that has never been
 indexed with `--full` or has changed since.
 
+A new version of `ebdx` may read more from each book, such as co-authors or a description.
+The next `index` then opens every book under the directory you give it once, changed or
+not, and counts it as updated.
+If you index several directories, run it again for each.
+Until then, searches use the metadata already stored.
+
 On an SSD, `index` reads up to four files at once.
 On a spinning disk, or one it cannot identify (network shares, ZFS, btrfs, and systems
 other than Linux), it reads one at a time, because parallel reads there are slower.
@@ -159,7 +166,7 @@ Explicit `--safe-csv` or `--no-safe-csv` goes before the command, requires
 | Command | Record fields |
 | --- | --- |
 | `discover` | `filename`, `parent`, full resolved `path` |
-| `search` | `id`, `title`, `author`, `series`, `series_index`, `path` |
+| `search` | `id`, `title`, `author`, `series`, `series_index`, `path`, `description` |
 | `index` | `total`, `indexed`, `updated`, `skipped`, `failed`, `dry_run` |
 | `schema` | `name`, `type`, `sql` |
 | `about` | `version`, `summary`, `repository`, `data_directory`, `database` |
@@ -223,8 +230,8 @@ $ ebdx discover ~/books
 ### search
 
 A query is **literal text**. Its words are searched for together across the indexed
-columns `title`, `author`, `series`, and `tags`, and a book matches when it carries all
-of them — in any column, adjacent or not:
+columns `title`, `author`, `series`, `tags`, and `description`, and a book matches when
+it carries all of them — in any column, adjacent or not:
 
 ```console
 $ ebdx search "Dune"
@@ -262,6 +269,7 @@ The query reaches the engine exactly as typed:
 ```console
 $ ebdx search --fts "title:Dune"              # one column
 $ ebdx search --fts "{title author}:Herbert"  # several columns
+$ ebdx search --fts "description:desert"      # only the blurb
 $ ebdx search --fts "Dune OR Foundation"      # boolean
 $ ebdx search --fts "NEAR(Frank Herbert, 5)"  # proximity
 $ ebdx search --fts "Found*"                  # prefix

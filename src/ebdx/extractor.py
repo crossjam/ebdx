@@ -4,7 +4,9 @@ EPUB metadata extraction module for ebdx.
 Extracts metadata from .epub files using ebooklib.
 """
 
+import html
 import math
+import re
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,6 +15,27 @@ from loguru import logger
 
 if TYPE_CHECKING:
     from ebooklib.epub import EpubBook
+
+
+# The version of the metadata read from each book. Raise it whenever extraction
+# gains or changes a field: the next index run then reads every book again,
+# including those whose files have not changed.
+METADATA_VERSION = 1
+
+_OPF_ROLE = "{http://www.idpf.org/2007/opf}role"
+
+# Markup is recognised by name because descriptions of programming books hold
+# code such as ``std::vector<int>``, which an HTML parser would take for a tag.
+_BLOCK_TAGS = (
+    *("address", "article", "aside", "blockquote", "br", "center", "dd", "div", "dl", "dt"),
+    *("footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "ol", "p", "pre"),
+    *("section", "table", "tbody", "td", "th", "thead", "tr", "ul"),
+)
+_INLINE_TAGS = (
+    *("a", "b", "big", "cite", "code", "em", "font", "i", "img", "s", "small", "span"),
+    *("strong", "sub", "sup", "tt", "u"),
+)
+_HTML_TAG = re.compile(rf"</?(?:{'|'.join(_BLOCK_TAGS + _INLINE_TAGS)})(?:\s[^<>]*)?/?>", re.I)
 
 
 def _text(value: object) -> str:
@@ -43,6 +66,52 @@ def _read_package(epub_path: Path) -> "EpubBook":
     return reader.load()
 
 
+def _authors(book: "EpubBook") -> list[tuple[str, str]]:
+    """Return every creator as a ``(name, role)`` pair, in document order.
+
+    EPUB 2 gives the role as an attribute, often a blank one, and EPUB 3 in a
+    separate element that refers to the creator by id. A creator that names
+    several people is kept whole: no rule splits them without breaking names
+    such as "Neff, Gina".
+    """
+    refined_roles: dict[str, str] = {}
+    for value, attrs in book.get_metadata("OPF", "meta"):
+        if attrs.get("property") == "role":
+            refined_roles.setdefault(_text(attrs.get("refines")), _text(value).strip())
+
+    authors = []
+    for value, attrs in book.get_metadata("DC", "creator"):
+        name = " ".join(_text(value).split())
+        role = _text(attrs.get(_OPF_ROLE)).strip()
+        if not role and attrs.get("id"):
+            role = refined_roles.get(f"#{attrs['id']}", "")
+        if name and (name, role) not in authors:
+            authors.append((name, role))
+    return authors
+
+
+def _plain_text(value: str) -> str:
+    """Return text without HTML markup, entities, or extra whitespace.
+
+    Two passes, because some books escape their markup twice: the first then
+    only uncovers the tags that the second removes.
+    """
+    for _ in range(2):
+        value = _strip_tags(value) if _HTML_TAG.search(value) else html.unescape(value)
+    return " ".join(value.split())
+
+
+def _strip_tags(value: str) -> str:
+    """Remove HTML tags, keeping words apart where a block or line ended."""
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(value, "html.parser")
+    for tag in soup.find_all(_BLOCK_TAGS):
+        tag.insert_before(" ")
+        tag.insert_after(" ")
+    return soup.get_text()
+
+
 def extract_metadata(epub_path: Path) -> dict | None:
     """Extract metadata from an EPUB file.
 
@@ -60,8 +129,12 @@ def extract_metadata(epub_path: Path) -> dict | None:
 
         # Extract core metadata
         title = _text(book.title)
-        creators = book.get_metadata("DC", "creator")
-        author = _text(creators[0][0]) if creators else ""
+        authors = _authors(book)
+
+        descriptions = (
+            _plain_text(_text(value)) for value, _ in book.get_metadata("DC", "description")
+        )
+        description = next(filter(None, descriptions), "")
 
         series = ""
         series_index = None
@@ -103,7 +176,9 @@ def extract_metadata(epub_path: Path) -> dict | None:
 
         metadata = {
             "title": title,
-            "author": author,
+            # A name appears once in the text, however many roles it has.
+            "author": ", ".join(dict.fromkeys(name for name, _ in authors)),
+            "authors": authors,
             "series": series,
             "series_index": series_index,
             "publisher": publisher,
@@ -111,6 +186,7 @@ def extract_metadata(epub_path: Path) -> dict | None:
             "isbn": isbn,
             "language": language,
             "tags": ", ".join(tags),
+            "description": description,
         }
 
         logger.debug(f"Extracted metadata from {epub_path.name}: {metadata['title']}")

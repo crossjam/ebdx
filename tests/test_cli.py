@@ -1553,3 +1553,39 @@ def test_discover_lists_a_bracketed_parent_directory_verbatim(
 
     assert result.exit_code == 0, result.output
     assert "[series]" in result.output
+
+
+@pytest.mark.parametrize("fmt", ["table", "json", "jsonl", "csv"])
+def test_search_finds_co_authors_and_descriptions(runner, tmp_path, make_epub, monkeypatch, fmt):
+    monkeypatch.setenv("COLUMNS", "300")
+    db_path = _index_library(
+        runner,
+        tmp_path,
+        make_epub,
+        [
+            {
+                "title": "Pragmatic",
+                "author": "Andy Hunt",
+                "co_authors": ["Dave Thomas"],
+                "description": "<p>From journeyman to master.</p>",
+            }
+        ],
+    )
+
+    for query in ("Thomas", "journeyman"):
+        result = runner.invoke(cli, ["--format", fmt, "search", query, "-d", str(db_path)])
+        assert result.exit_code == 0, result.output
+        if fmt == "table":
+            assert "Andy Hunt, Dave Thomas" in result.output
+            assert "journeyman" not in result.output
+            continue
+        (record,) = _parse_records(result, fmt)
+        assert list(record)[-1] == "description"
+        assert record["author"] == "Andy Hunt, Dave Thomas"
+        assert record["description"] == "From journeyman to master."
+
+
+def test_search_help_names_every_searched_column(runner):
+    help_text = " ".join(runner.invoke(cli, ["search", "--help"]).output.split())
+
+    assert "title, all authors, series, tags, and description" in help_text
