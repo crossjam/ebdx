@@ -1025,7 +1025,7 @@ def test_file_stats_migration_opens_an_existing_version_1_database(tmp_path):
 
     migrated = get_database(str(db_path))
 
-    assert migrated.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert migrated.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     row = migrated["books"].get(saved.id)
     assert row["title"] == "Dune"
     # Facts and indexing time for a legacy row are unknown until it is re-indexed.

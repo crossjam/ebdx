@@ -461,7 +461,7 @@ def discover(ctx: click.Context, paths: tuple[Path, ...], limit: int):
 @click.option(
     "--full",
     is_flag=True,
-    help="Hash every file instead of trusting an unchanged size and modification time",
+    help="Read and hash the whole of every file, to find changes the quick check cannot",
 )
 @click.pass_context
 def index(ctx: click.Context, root: Path, database, jobs: int | None, full: bool):

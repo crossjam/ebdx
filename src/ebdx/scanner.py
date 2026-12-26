@@ -19,7 +19,7 @@ from loguru import logger
 from rich.console import Console
 
 from ebdx.progress import file_progress, short_name, walk_progress
-from ebdx.utils.file_stats import FileStats, get_file_stats
+from ebdx.utils.file_stats import FileStats, get_file_stats, get_size_and_mtime
 
 # Books are written in batches because committing each one separately costs far
 # more than storing it. A batch held for this many seconds is also flushed, once
@@ -69,25 +69,51 @@ def _find_epub_files(root: Path, *, show_progress: bool) -> list[Path]:
 
 
 def _saved_file_facts(db: sqlite_utils.Database) -> dict[str, FileStats]:
-    """Return the stored file facts keyed by the canonical book path."""
+    """Return the stored file facts keyed by the canonical book path.
+
+    A dry run reads a database that a real run would migrate first, so columns
+    may be missing. A missing fact is an unknown one.
+    """
+    columns = db["books"].columns_dict
+    if not {"file_size", "file_mtime", "content_hash"} <= set(columns):
+        return {}
+    fingerprint = "fingerprint" if "fingerprint" in columns else "NULL"
     return {
-        row[0]: FileStats(size=row[1], mtime=row[2], content_hash=row[3])
-        for row in db.execute("SELECT path, file_size, file_mtime, content_hash FROM books")
+        path: FileStats(*facts)
+        for path, *facts in db.execute(
+            f"SELECT path, file_size, file_mtime, content_hash, {fingerprint} FROM books"
+        )
     }
 
 
 def _facts_match(saved: FileStats | None, current: FileStats) -> bool:
-    """Whether two complete file-fact sets prove a file is unchanged.
+    """Whether a file's record already holds exactly these facts.
 
     A partial read is deliberately never trusted as a change detector. It is
     still stored after a successful extraction so a later scan can retry it.
     """
-    return _is_complete(saved) and saved == current
+    return _can_compare(saved) and saved == current
 
 
-def _is_complete(facts: FileStats | None) -> bool:
-    """Whether every fact is known, so that the set can be compared at all."""
-    return facts is not None and None not in facts
+def _can_compare(facts: FileStats | None) -> bool:
+    """Whether enough is known about a file to tell if it has changed."""
+    return (
+        facts is not None
+        and facts.size is not None
+        and facts.mtime is not None
+        and (facts.fingerprint is not None or facts.content_hash is not None)
+    )
+
+
+def _same_contents(saved: FileStats, current: FileStats) -> bool:
+    """Whether a file still holds what was recorded, by the best shared evidence.
+
+    The content hash decides when both sides have one, because it sees damage
+    that the fingerprint cannot.
+    """
+    if saved.content_hash is not None and current.content_hash is not None:
+        return saved.content_hash == current.content_hash
+    return saved.fingerprint is not None and saved.fingerprint == current.fingerprint
 
 
 def _index_timestamp() -> str:
@@ -136,17 +162,24 @@ def _read_file(path: Path, saved_facts: dict[str, FileStats], *, full: bool) -> 
     try:
         resolved = str(path.resolve())
         saved = saved_facts.get(resolved)
-        known = saved is not None and _is_complete(saved)
-        if known and not full:
-            facts = get_file_stats(path, hash_contents=False)
-            if facts[:2] == saved[:2]:
-                return _Reading(path, resolved, saved)
+        if not _can_compare(saved):
+            saved = None
+        if saved is not None and not full and get_size_and_mtime(path) == saved[:2]:
+            return _Reading(path, resolved, saved)
 
         version = _file_version(path)
-        facts = get_file_stats(path)
-        same_contents = known and facts.content_hash == saved.content_hash
-        metadata = None if same_contents else extract_metadata(path)
-        if metadata is None and not same_contents:
+        facts = get_file_stats(path, hash_contents=full)
+        metadata = None
+        # A full run that could not read every byte has verified nothing.
+        verified = not full or facts.content_hash is not None
+        unchanged = saved is not None and verified and _same_contents(saved, facts)
+        if unchanged and facts.content_hash is None:
+            # Keep the last verified hash, for a later full run to check.
+            facts = facts._replace(content_hash=saved.content_hash)
+        elif not unchanged:
+            metadata = extract_metadata(path)
+
+        if metadata is None and not unchanged:
             problem = f"No metadata found for {path}"
         elif _file_version(path) != version:
             # Metadata and facts must describe the same file version. A change
@@ -165,7 +198,8 @@ def _read_files(
 ) -> Iterator[_Reading]:
     """Yield a reading for each path, in order, using ``jobs`` threads.
 
-    Threads suffice because hashing, nearly all of the work, releases the GIL.
+    Threads suffice because the time goes on hashing and on waiting for the
+    disk, both of which release the GIL.
     Reading runs a little ahead of the file being yielded, so that one large
     book does not leave the other threads idle.
     """
@@ -240,18 +274,18 @@ class _BookWriter:
 
         def store(resolved: str, book: _Reading) -> str:
             """Write one book and return the count it belongs to."""
-            size, mtime, content_hash = book.facts
             if book.metadata is None:
-                refresh_file_facts(self._db, resolved, size=size, mtime=mtime)
+                refresh_file_facts(self._db, resolved, book.facts)
                 return "skipped"
             saved = save_book(
                 self._db,
                 {
                     **book.metadata,
                     "path": resolved,
-                    "file_size": size,
-                    "file_mtime": mtime,
-                    "content_hash": content_hash,
+                    "file_size": book.facts.size,
+                    "file_mtime": book.facts.mtime,
+                    "content_hash": book.facts.content_hash,
+                    "fingerprint": book.facts.fingerprint,
                     "indexed_at": _index_timestamp(),
                 },
             )
@@ -323,8 +357,9 @@ def scan_and_index(
             on a spinning disk the extra seeking makes it slower, so the
             default is one. Writes always happen on the calling thread, in the
             order the files were found.
-        full: Whether to hash every file, rather than trusting a matching size
-            and modification time to mean it is unchanged.
+        full: Whether to read and hash the whole of every file. Otherwise a
+            matching size and modification time, or failing that a matching
+            fingerprint, is taken to mean that it is unchanged.
 
     Returns:
         A dictionary with per-run counts: ``total`` files found, ``indexed``
@@ -345,9 +380,7 @@ def scan_and_index(
     if not epub_files:
         return stats
 
-    saved_facts: dict[str, FileStats] = {}
-    if {"file_size", "file_mtime", "content_hash"} <= set(db["books"].columns_dict):
-        saved_facts = _saved_file_facts(db)
+    saved_facts = _saved_file_facts(db)
 
     writer = _BookWriter(db, stats, saved_facts)
     readings = _read_files(epub_files, lambda path: _read_file(path, saved_facts, full=full), jobs)
@@ -436,12 +469,7 @@ def plan_index(
     saved_facts: dict[str, FileStats] = {}
     if mode == "compare" and db is not None:
         known_paths = {row[0] for row in db.execute("SELECT path FROM books")}
-        # A version-1 database is readable during a dry run but has not yet
-        # received the file-stat migration a real run applies before scanning.
-        # Treat all of its facts as absent rather than issuing a query for
-        # columns that do not exist yet.
-        if {"file_size", "file_mtime", "content_hash"} <= set(db["books"].columns_dict):
-            saved_facts = _saved_file_facts(db)
+        saved_facts = _saved_file_facts(db)
 
     readings = _read_files(epub_files, lambda path: _read_file(path, saved_facts, full=full), jobs)
     with (
