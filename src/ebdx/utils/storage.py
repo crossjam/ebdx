@@ -28,5 +28,6 @@ def _is_solid_state(path: Path) -> bool:
         # A partition has no queue of its own; the disk above it does.
         queue = next(d / "queue" for d in (entry, entry.parent) if (d / "queue").is_dir())
         return (queue / "rotational").read_text().strip() == "0"
-    except (OSError, StopIteration):
+    except (AttributeError, OSError, StopIteration):
+        # AttributeError: Windows has no device numbers to look up.
         return False

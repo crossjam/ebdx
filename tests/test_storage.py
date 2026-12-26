@@ -44,3 +44,11 @@ def test_jobs_do_not_exceed_the_cpus(tmp_path, block_device, monkeypatch):
 
 def test_an_unidentified_disk_gets_one_job(tmp_path, block_device):
     assert storage.default_jobs(tmp_path) == 1
+
+
+@pytest.mark.parametrize("missing", ["major", "minor"])
+def test_a_system_without_device_numbers_gets_one_job(tmp_path, block_device, monkeypatch, missing):
+    """Windows has neither function."""
+    block_device(0)
+    monkeypatch.delattr(os, missing)
+    assert storage.default_jobs(tmp_path) == 1

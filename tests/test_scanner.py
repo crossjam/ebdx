@@ -9,6 +9,7 @@ import io
 import os
 import sqlite3
 import threading
+from types import SimpleNamespace
 
 import pytest
 from conftest import terminal_frames
@@ -515,6 +516,36 @@ def test_an_old_batch_is_written_before_it_is_full(tmp_path, make_epub, monkeypa
     scan_and_index(tmp_path / "library", db)
 
     assert seen == [0, 1]
+
+
+def test_an_old_batch_is_written_even_if_no_more_books_join_it(
+    tmp_path, make_epub, make_corrupt_epub, monkeypatch
+):
+    """Skipped and failed files take time too, and may follow a book for minutes."""
+    make_epub("library/book0.epub", title="Book 0")
+    make_corrupt_epub("library/book1.epub")
+    make_epub("library/book2.epub", title="Book 2")
+    db_path = tmp_path / "ebdx.db"
+
+    import ebdx.extractor as extractor
+
+    now = 0.0
+    monkeypatch.setattr(scanner, "time", SimpleNamespace(monotonic=lambda: now))
+    extract_metadata = extractor.extract_metadata
+    stored_before = {}
+
+    def extract(path):
+        nonlocal now
+        stored_before[path.name] = _stored_titles(db_path)
+        if path.name == "book1.epub":
+            now += scanner._BATCH_SECONDS
+        return extract_metadata(path)
+
+    monkeypatch.setattr(extractor, "extract_metadata", extract)
+    scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert stored_before["book1.epub"] == set()
+    assert stored_before["book2.epub"] == {"Book 0"}
 
 
 def test_one_failed_write_does_not_lose_the_rest_of_its_batch(tmp_path, make_epub, monkeypatch):

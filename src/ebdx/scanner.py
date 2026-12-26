@@ -209,11 +209,16 @@ class _BookWriter:
         return resolved in self._pending
 
     def add(self, book: _Reading) -> None:
-        """Queue one book, writing the batch if it is now full or old enough."""
+        """Queue one book for the next batch."""
         if not self._pending:
             self._oldest = time.monotonic()
         self._pending[book.resolved] = book
-        if len(self._pending) >= _BATCH_SIZE or time.monotonic() - self._oldest >= _BATCH_SECONDS:
+
+    def flush_if_due(self) -> None:
+        """Write the batch if it is full or has been held for long enough."""
+        if self._pending and (
+            len(self._pending) >= _BATCH_SIZE or time.monotonic() - self._oldest >= _BATCH_SECONDS
+        ):
             self.flush()
 
     def flush(self) -> None:
@@ -366,6 +371,10 @@ def scan_and_index(
                     stats["skipped"] += 1
                 else:
                     writer.add(reading)
+
+                # After every file, not only a stored one: a long run of skipped
+                # or failed files must not hold a batch back.
+                writer.flush_if_due()
         finally:
             # Also on the way out of an interrupted run, so that the books it
             # had already read are kept.
