@@ -11,6 +11,8 @@ from typing import cast
 
 import click
 
+from ebdx.usage import HintedGroup
+
 
 def _output_options(fn: Callable) -> Callable:
     """Add the output options shared by sqlite-utils inspection commands."""
@@ -53,22 +55,22 @@ def _database_option(fn: Callable) -> Callable:
     )(fn)
 
 
-def _database(ctx: click.Context, database: Path | None = None) -> Path:
+def _database(ctx: click.Context, database: Path | None = None) -> tuple[Path, bool]:
+    """Return the selected database and whether an option named it."""
     if database is not None:
-        return database
+        return database, True
     obj = ctx.find_object(dict)
     if obj is None:
         raise click.UsageError("The sql command must run under the ebdx CLI group.")
-    return cast(dict[str, Path], obj)["sql_database"]
+    return cast(tuple[Path, bool], obj["sql_database"])
 
 
-def _require_database(database: Path) -> None:
-    from ebdx.cli import console
+def _require_database(database: Path, *, given: bool) -> None:
+    from ebdx.cli import report_missing_database
 
     if database.exists():
         return
-    console.print(f"[red]No database found at:[/red] {database}")
-    console.print("[yellow]Run 'ebdx index <directory>' to create a database first.[/yellow]")
+    report_missing_database(database, given=given)
     raise click.Abort()
 
 
@@ -196,8 +198,8 @@ def _invoke(ctx: click.Context, command_name: str, *, database: Path | None = No
     """Invoke one sqlite-utils command against the selected database."""
     import sqlite_utils.cli as sqlite_cli
 
-    selected_database = _database(ctx, database)
-    _require_database(selected_database)
+    selected_database, given = _database(ctx, database)
+    _require_database(selected_database, given=given)
     try:
         with _sqlite_utils_read_only(selected_database) as db:
             if command_name == "dump":
@@ -216,11 +218,12 @@ def _invoke(ctx: click.Context, command_name: str, *, database: Path | None = No
 
 
 @click.group(
+    cls=HintedGroup,
     help=(
         "Read-only sqlite-utils inspection commands for the ebdx database. "
         "The default database contains the books and books_fts tables. "
         "Use 'ebdx schema' for the friendly Rich view."
-    )
+    ),
 )
 @click.option(
     "--database",
@@ -234,7 +237,10 @@ def sql(ctx: click.Context, database: Path | None):
     """Inspect the ebdx SQLite database without changing it."""
     from ebdx.cli import get_default_db_path
 
-    ctx.ensure_object(dict)["sql_database"] = database or get_default_db_path()
+    ctx.ensure_object(dict)["sql_database"] = (
+        database or get_default_db_path(),
+        database is not None,
+    )
 
 
 @sql.command()

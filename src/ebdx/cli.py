@@ -14,10 +14,12 @@ import click
 from loguru import logger
 from platformdirs import user_data_dir
 from rich.console import Console
+from rich.markup import escape
 
 from ebdx.output import Listing, emit, limit_option, output_format
 from ebdx.progress import diagnostic_console, file_progress, log_sink, short_name, walk_progress
 from ebdx.sql import sql as sql_group
+from ebdx.usage import HintedGroup
 
 APP_NAME = "ebdx"
 APP_AUTHOR = "crossjam"
@@ -36,6 +38,8 @@ console = ResultConsole()
 SEARCH_FIELDS = ("id", "title", "author", "series", "series_index", "path")
 DISCOVERY_FIELDS = ("filename", "parent", "path")
 SCHEMA_FIELDS = ("name", "type", "sql")
+# A new database is created only under one of these names.
+DATABASE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 INDEX_FIELDS = ("total", "indexed", "updated", "skipped", "failed", "dry_run")
 
 
@@ -107,6 +111,41 @@ def _open_database(database, *, read_only: bool = False):
         return get_database(str(database), read_only=read_only)
     except sqlite3.DatabaseError as e:
         _abort_unusable_database(database, e)
+
+
+def _refuse_unnamed_database(database) -> None:
+    """Stop before creating a database at a path that does not look like one.
+
+    ``-dune`` parses as ``-d une``, so a mistyped option can name a database
+    that nobody asked for. Only creation is restricted: a file that already
+    exists is opened whatever it is called.
+    """
+    path = Path(database)
+    if path.exists() or path.suffix.lower() in DATABASE_SUFFIXES:
+        return
+    console.print(
+        f"[red]Will not create a database at:[/red] {escape(str(database))} "
+        "(given as -d/--database)",
+        soft_wrap=True,
+    )
+    console.print(
+        "[yellow]The name of a new database must end in .db, .sqlite, or .sqlite3.[/yellow]",
+        soft_wrap=True,
+    )
+    raise click.Abort()
+
+
+def report_missing_database(database, *, given: bool) -> None:
+    """Say that there is no database at a path, and where the path came from.
+
+    Naming the option makes a path swallowed from a mistyped one recognisable,
+    rather than reading as a missing library.
+    """
+    source = "given as -d/--database" if given else "the default location"
+    console.print(
+        f"[red]No database found at:[/red] {escape(str(database))} ({source})", soft_wrap=True
+    )
+    console.print("[yellow]Run 'ebdx index <directory>' to create a database first.[/yellow]")
 
 
 def _abort_unusable_database(database, error) -> None:
@@ -307,7 +346,7 @@ def get_default_db_path() -> Path:
     return get_data_dir() / "ebdx.db"
 
 
-@click.group()
+@click.group(cls=HintedGroup)
 @click.option(
     "-v",
     "--verbose",
@@ -449,7 +488,8 @@ def discover(ctx: click.Context, paths: tuple[Path, ...], limit: int):
     "-d",
     type=click.Path(file_okay=True, dir_okay=False),
     default=None,
-    help="Database path (default: XDG data directory)",
+    help="Database path (default: XDG data directory). A new one must end in .db, .sqlite, "
+    "or .sqlite3",
 )
 @click.option(
     "--jobs",
@@ -484,6 +524,8 @@ def index(ctx: click.Context, root: Path, database, jobs: int | None, full: bool
         if not dry_run:
             _ensure_data_dir()
         database = get_default_db_path()
+    else:
+        _refuse_unnamed_database(database)
 
     show_progress = _show_progress(ctx)
 
@@ -562,7 +604,8 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
     """
     from ebdx.db import InvalidQueryError, count_search_books, search_books, validate_query
 
-    if database is None:
+    given = database is not None
+    if not given:
         database = get_default_db_path()
 
     dry_run = _is_dry_run(ctx)
@@ -574,8 +617,7 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
     # exist raises, which would be reported as an unusable database rather
     # than a missing one.
     if not Path(database).exists():
-        console.print(f"[red]No database found at:[/red] {database}")
-        console.print("[yellow]Run 'ebdx index <directory>' to create a database first.[/yellow]")
+        report_missing_database(database, given=given)
         raise click.Abort()
 
     db = _open_database(database, read_only=dry_run)
@@ -688,7 +730,8 @@ def schema(ctx: click.Context, database):
 
     Shows the tables and indexes in the ebdx SQLite database.
     """
-    if database is None:
+    given = database is not None
+    if not given:
         database = get_default_db_path()
 
     dry_run = _is_dry_run(ctx)
@@ -697,8 +740,7 @@ def schema(ctx: click.Context, database):
 
     # Guard before the open, for the same reason as in `search`.
     if not Path(database).exists():
-        console.print(f"[red]No database found at:[/red] {database}")
-        console.print("[yellow]Run 'ebdx index <directory>' to create a database first.[/yellow]")
+        report_missing_database(database, given=given)
         if output_format() != "table":
             raise click.Abort()
         return
