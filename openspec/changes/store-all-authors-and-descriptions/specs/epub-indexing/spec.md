@@ -43,8 +43,9 @@ modification time are non-null and it has a saved fingerprint or SHA-256 content
 
 A record SHALL note which version of the extracted metadata it holds. If that version is
 older than the one the tool now extracts, the file's metadata SHALL be extracted and stored
-whatever its saved facts say. If the file's size and modification time are unchanged and no
-new content hash was computed, a saved one SHALL be kept. Only files beneath the given root
+whatever its saved facts say. If the file's size and modification time are unchanged, no
+new content hash was computed, and no saved fingerprint differs from the current one, a
+saved content hash SHALL be kept. Only files beneath the given root
 are read, so records for books elsewhere keep their older metadata until their own root is
 indexed.
 

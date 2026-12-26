@@ -87,8 +87,8 @@ is older than the current one, whatever its size, date, fingerprint, or hash say
 - Because it is stored per book, an interrupted refresh resumes, and a book whose file is
   missing keeps what it has.
 - A refreshed book counts as `updated`, and its `indexed_at` changes.
-- If its size and modification time are unchanged and the run computed no hash, a saved one
-  is kept. The file was not shown to have changed, and discarding the hash would lose what
+- If its size and modification time are unchanged, no saved fingerprint differs, and the run
+  computed no hash, a saved one is kept. The file was not shown to have changed, and discarding the hash would lose what
   `--full` compares against. A hash that `--full` computes always replaces the saved one.
 - Only files beneath the root given to `index` are read. A library indexed from several
   roots is refreshed as each one is indexed again.
@@ -106,10 +106,25 @@ With descriptions indexed, the default ranking still put every title match in th
 for `python`, `rust`, and `security` on the sample, the same as with weights. Weights can
 be added if real use shows a need.
 
+## Results
+
+| Measurement | Result |
+| --- | --- |
+| Fresh index of the 227-book sample, SSD | 1.0 s (0.9 s before) |
+| Refresh of 2,311 books after upgrading, spinning disk | 77 s |
+| The run after it | 0.5 s |
+| Books that gained co-authors | 592 |
+| Books that gained a description | 1,276 |
+| Database size | 1.8 MB to 3.6 MB |
+
+The refresh was run on a copy of a real database. Every other field, and all saved content
+hashes, were unchanged. The disk cache was not cleared, so a cold refresh may take longer.
+In 18 descriptions some entities remain, because their publisher escaped them three times.
+
 ## Risks / Trade-offs
 
-- [The first run after upgrading opens every book] → Two to three minutes on a spinning
-  disk, once. The README says so, and a dry run reports the books as "would update".
+- [The first run after upgrading opens every book] → A minute or two on a spinning disk,
+  once. The README says so, and a dry run reports the books as "would update".
 - [A failed read during the refresh] → The existing row is kept, the file is counted as
   failed, and it is tried again on the next run.
 - [`author` text and `book_authors` could disagree] → Both are written by `save_book` in

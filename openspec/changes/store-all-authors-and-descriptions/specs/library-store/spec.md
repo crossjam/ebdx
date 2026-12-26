@@ -127,6 +127,18 @@ later open SHALL resume from there.
 - **THEN** the remaining steps are applied from that version and the recorded version is the
   current one
 
+### Requirement: Fingerprints are added without losing saved facts
+
+Opening a database from the version before fingerprints SHALL add the nullable field in
+place and SHALL keep every saved fact, so that an unchanged book with a saved content
+hash can still be recognised as unchanged.
+
+#### Scenario: Unchanged books after the migration
+
+- **WHEN** such a database is migrated and its unchanged library is indexed again
+- **THEN** each book is read once if its metadata is out of date, its saved content hash is
+  kept, and the next run skips it without opening it
+
 ## ADDED Requirements
 
 ### Requirement: Existing authors survive the move to several authors
