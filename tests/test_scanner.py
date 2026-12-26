@@ -4,6 +4,7 @@ These exercise ``scan_and_index`` against generated EPUBs and the real
 database layer, covering the path the ``ebdx index`` command takes.
 """
 
+import contextlib
 import io
 import sqlite3
 
@@ -12,7 +13,7 @@ from conftest import terminal_frames
 from loguru import logger
 from rich.console import Console
 
-from ebdx import progress
+from ebdx import progress, scanner
 from ebdx.db import (
     SCHEMA_VERSION,
     UnindexableDatabaseError,
@@ -434,6 +435,112 @@ def test_plan_counts_a_symlink_to_an_indexed_file_as_an_update(tmp_path, make_ep
 
     assert planned == {"total": 2, "indexed": 1, "updated": 0, "skipped": 1, "failed": 0}
     assert planned == actual
+
+
+# --- batched writes ----------------------------------------------------------
+
+
+def _make_books(make_epub, count):
+    for i in range(count):
+        make_epub(f"library/book{i}.epub", title=f"Book {i}", author=f"Author {i}")
+
+
+def _fail_to_save(monkeypatch, title, *, before_raising=lambda db: None):
+    """Make storing one title fail after its row has been written."""
+    import ebdx.db as ebdx_db
+
+    save_book = ebdx_db.save_book
+
+    def failing(db, book):
+        saved = save_book(db, book)
+        if book["title"] == title:
+            before_raising(db)
+            raise sqlite3.OperationalError("injected")
+        return saved
+
+    monkeypatch.setattr(ebdx_db, "save_book", failing)
+
+
+def _stored_titles(db_path):
+    """The titles a separate connection can see, so only committed ones."""
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        return {title for (title,) in conn.execute("SELECT title FROM books")}
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 5])
+def test_every_book_is_stored_whatever_the_batch_boundary(tmp_path, make_epub, monkeypatch, count):
+    monkeypatch.setattr(scanner, "_BATCH_SIZE", 2)
+    _make_books(make_epub, count)
+    db_path = tmp_path / "ebdx.db"
+
+    stats = scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert stats["indexed"] == count
+    assert _stored_titles(db_path) == {f"Book {i}" for i in range(count)}
+
+
+def test_an_old_batch_is_written_before_it_is_full(tmp_path, make_epub, monkeypatch):
+    monkeypatch.setattr(scanner, "_BATCH_SECONDS", 0.0)
+    _make_books(make_epub, 2)
+    db_path = tmp_path / "ebdx.db"
+    db = get_database(db_path)
+
+    import ebdx.extractor as extractor
+
+    extract_metadata = extractor.extract_metadata
+    seen = []
+
+    def extract(path):
+        seen.append(len(_stored_titles(db_path)))
+        return extract_metadata(path)
+
+    monkeypatch.setattr(extractor, "extract_metadata", extract)
+    scan_and_index(tmp_path / "library", db)
+
+    assert seen == [0, 1]
+
+
+def test_one_failed_write_does_not_lose_the_rest_of_its_batch(tmp_path, make_epub, monkeypatch):
+    _make_books(make_epub, 3)
+    _fail_to_save(monkeypatch, "Book 1")
+    db_path = tmp_path / "ebdx.db"
+
+    stats = scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert stats == {"total": 3, "indexed": 2, "updated": 0, "skipped": 0, "failed": 1}
+    assert _stored_titles(db_path) == {"Book 0", "Book 2"}
+
+
+def test_a_batch_sqlite_rolled_back_is_counted_as_failed(tmp_path, make_epub, monkeypatch):
+    """A full disk can undo the whole transaction, including books already written."""
+    _make_books(make_epub, 3)
+    _fail_to_save(monkeypatch, "Book 1", before_raising=lambda db: db.conn.rollback())
+    db_path = tmp_path / "ebdx.db"
+
+    stats = scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert stats == {"total": 3, "indexed": 0, "updated": 0, "skipped": 0, "failed": 3}
+    assert _stored_titles(db_path) == set()
+
+
+def test_an_interrupted_run_keeps_the_books_already_read(tmp_path, make_epub, monkeypatch):
+    _make_books(make_epub, 3)
+    db_path = tmp_path / "ebdx.db"
+
+    import ebdx.extractor as extractor
+
+    extract_metadata = extractor.extract_metadata
+
+    def interrupted(path):
+        if path.name == "book2.epub":
+            raise KeyboardInterrupt
+        return extract_metadata(path)
+
+    monkeypatch.setattr(extractor, "extract_metadata", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert _stored_titles(db_path) == {"Book 0", "Book 1"}
 
 
 # --- progress display --------------------------------------------------------

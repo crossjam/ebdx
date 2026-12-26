@@ -5,9 +5,11 @@ Walks directories to find EPUB files and extracts their metadata
 for indexing into the database.
 """
 
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import sqlite_utils
 from loguru import logger
@@ -15,6 +17,12 @@ from rich.console import Console
 
 from ebdx.progress import file_progress, short_name, walk_progress
 from ebdx.utils.file_stats import FileStats, get_file_stats
+
+# Books are written in batches because committing each one separately costs far
+# more than storing it. A batch is also flushed once it has been held this many
+# seconds, so on a slow disk a crash loses little work.
+_BATCH_SIZE = 100
+_BATCH_SECONDS = 5.0
 
 
 def iter_files(root: Path) -> Iterator[Path]:
@@ -81,6 +89,98 @@ def _index_timestamp() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+class _PendingBook(NamedTuple):
+    """One book that has been read and is waiting to be stored."""
+
+    path: Path
+    metadata: dict
+    facts: FileStats
+
+
+class _BookWriter:
+    """Stores books in batches, keeping the run's counts and saved facts current.
+
+    Books are held in memory and written in one short transaction, rather than
+    in a transaction left open while files are read, so the database is not
+    locked against other writers for the length of a scan. Nothing is counted,
+    or trusted as saved, until its batch has committed.
+    """
+
+    def __init__(
+        self, db: sqlite_utils.Database, stats: dict, saved_facts: dict[str, FileStats]
+    ) -> None:
+        self._db = db
+        self._stats = stats
+        self._saved_facts = saved_facts
+        self._pending: dict[str, _PendingBook] = {}
+        self._oldest = 0.0
+
+    def is_pending(self, resolved: str) -> bool:
+        """Whether a book at this path is waiting to be stored."""
+        return resolved in self._pending
+
+    def add(self, resolved: str, book: _PendingBook) -> None:
+        """Queue one book, writing the batch if it is now full or old enough."""
+        if not self._pending:
+            self._oldest = time.monotonic()
+        self._pending[resolved] = book
+        if len(self._pending) >= _BATCH_SIZE or time.monotonic() - self._oldest >= _BATCH_SECONDS:
+            self.flush()
+
+    def flush(self) -> None:
+        """Write every queued book, isolating each one's failure from the rest."""
+        from ebdx.db import save_book
+
+        batch, self._pending = self._pending, {}
+        if not batch:
+            return
+
+        created: dict[str, bool] = {}
+        failed: dict[str, Exception] = {}
+        try:
+            with self._db.atomic():
+                for resolved, book in batch.items():
+                    try:
+                        # Nested, so this is a savepoint: one book's failure
+                        # undoes that book alone.
+                        with self._db.atomic():
+                            saved = save_book(
+                                self._db,
+                                {
+                                    **book.metadata,
+                                    "path": resolved,
+                                    "file_size": book.facts.size,
+                                    "file_mtime": book.facts.mtime,
+                                    "content_hash": book.facts.content_hash,
+                                    "indexed_at": _index_timestamp(),
+                                },
+                            )
+                        created[resolved] = saved.created
+                    except Exception as e:
+                        if not self._db.conn.in_transaction:
+                            # Some errors, a full disk among them, make SQLite
+                            # roll back everything. Carrying on would store the
+                            # rest outside the batch and miscount what was lost.
+                            raise
+                        failed[resolved] = e
+        except Exception as e:
+            # The batch did not commit, so none of it was stored.
+            failed = {resolved: failed.get(resolved, e) for resolved in batch}
+            created = {}
+
+        # A write that fails is an error rather than a warning: the database or
+        # the disk is the problem, not the book, and --quiet promises to show
+        # errors.
+        for resolved, error in failed.items():
+            logger.error(f"Failed to store {batch[resolved].path}: {error}")
+            self._stats["failed"] += 1
+        for resolved, was_created in created.items():
+            self._stats["indexed" if was_created else "updated"] += 1
+            # A second path resolving to this file (for example, a symlink)
+            # sees the facts just written and can skip extraction too.
+            self._saved_facts[resolved] = batch[resolved].facts
+
+
 def scan_and_index(
     root: Path,
     db: sqlite_utils.Database,
@@ -113,7 +213,6 @@ def scan_and_index(
         because they could not be read, changed while being read, or could
         not be stored.
     """
-    from ebdx.db import save_book
     from ebdx.extractor import extract_metadata
 
     if console is None:
@@ -132,67 +231,52 @@ def scan_and_index(
     if {"file_size", "file_mtime", "content_hash"} <= set(db["books"].columns_dict):
         saved_facts = _saved_file_facts(db)
 
+    writer = _BookWriter(db, stats, saved_facts)
     with file_progress(
         epub_files,
         "Extracting metadata",
         enabled=show_progress,
     ) as tracked:
-        for epub_path in tracked:
-            resolved = str(epub_path.resolve())
-            file_stats = get_file_stats(epub_path)
-            if _facts_match(saved_facts.get(resolved), file_stats):
-                stats["skipped"] += 1
-                continue
+        try:
+            for epub_path in tracked:
+                resolved = str(epub_path.resolve())
+                if writer.is_pending(resolved):
+                    # Another path to a book still in the batch. Store it now,
+                    # so this one is compared with what was really saved.
+                    writer.flush()
 
-            # Reading a file and storing it fail for different reasons and
-            # deserve different levels, so they are caught separately. A file
-            # this run could not read is a warning -- expected in a messy
-            # library, and --quiet is meant to hide it. A write that fails is
-            # an error: the database or the disk is the problem, not the book,
-            # and --quiet promises to show errors.
-            try:
-                metadata = extract_metadata(epub_path)
-            except Exception as e:
-                logger.warning(f"Error reading {epub_path}: {e}")
-                stats["failed"] += 1
-                continue
+                file_stats = get_file_stats(epub_path)
+                if _facts_match(saved_facts.get(resolved), file_stats):
+                    stats["skipped"] += 1
+                    continue
 
-            if metadata is None:
-                logger.warning(f"No metadata found for {epub_path}")
-                stats["failed"] += 1
-                continue
+                # A file this run could not read is a warning -- expected in a
+                # messy library, and --quiet is meant to hide it.
+                try:
+                    metadata = extract_metadata(epub_path)
+                except Exception as e:
+                    logger.warning(f"Error reading {epub_path}: {e}")
+                    stats["failed"] += 1
+                    continue
 
-            # Metadata and facts must describe the same file version.  A
-            # change during extraction would otherwise save new metadata with
-            # the old facts, allowing a later scan to incorrectly skip it.
-            final_file_stats = get_file_stats(epub_path)
-            if final_file_stats != file_stats:
-                logger.warning(f"File changed while reading {epub_path}; deferring indexing")
-                stats["failed"] += 1
-                continue
+                if metadata is None:
+                    logger.warning(f"No metadata found for {epub_path}")
+                    stats["failed"] += 1
+                    continue
 
-            try:
-                # save_book keys a book by its absolute path; the resolved path
-                # is also what search results report.
-                metadata.update(
-                    {
-                        "path": resolved,
-                        "file_size": file_stats.size,
-                        "file_mtime": file_stats.mtime,
-                        "content_hash": file_stats.content_hash,
-                        "indexed_at": _index_timestamp(),
-                    }
-                )
-                saved = save_book(db, metadata)
-            except Exception as e:
-                logger.error(f"Failed to store {epub_path}: {e}")
-                stats["failed"] += 1
-                continue
+                # Metadata and facts must describe the same file version.  A
+                # change during extraction would otherwise save new metadata with
+                # the old facts, allowing a later scan to incorrectly skip it.
+                if get_file_stats(epub_path) != file_stats:
+                    logger.warning(f"File changed while reading {epub_path}; deferring indexing")
+                    stats["failed"] += 1
+                    continue
 
-            stats["indexed" if saved.created else "updated"] += 1
-            # A second path resolving to this file (for example, a symlink)
-            # sees the facts just written and can skip extraction too.
-            saved_facts[resolved] = file_stats
+                writer.add(resolved, _PendingBook(epub_path, metadata, file_stats))
+        finally:
+            # Also on the way out of an interrupted run, so that the books it
+            # had already read are kept.
+            writer.flush()
 
     return stats
 

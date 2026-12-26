@@ -7,8 +7,12 @@ Extracts metadata from .epub files using ebooklib.
 import math
 from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from loguru import logger
+
+if TYPE_CHECKING:
+    from ebooklib.epub import EpubBook
 
 
 def _text(value: object) -> str:
@@ -21,8 +25,29 @@ def _text(value: object) -> str:
     return "" if value is None else str(value)
 
 
+def _read_package(epub_path: Path) -> "EpubBook":
+    """Read an EPUB's package metadata without loading the book's contents.
+
+    ``epub.read_epub`` decompresses every chapter, image and font on the way to
+    the few fields wanted here, which is nearly all of its cost on a large
+    book. The manifest step is what loads them, and the spine and guide only
+    describe them, so those three are switched off and ebooklib's own container
+    and metadata parsing does the rest. Should a later ebooklib rename them,
+    the full read comes back: slower, but still correct.
+    """
+    from ebooklib import epub
+
+    reader = epub.EpubReader(str(epub_path))
+    for step in ("_load_manifest", "_load_spine", "_load_guide"):
+        setattr(reader, step, lambda: None)
+    return reader.load()
+
+
 def extract_metadata(epub_path: Path) -> dict | None:
     """Extract metadata from an EPUB file.
+
+    Only the container and package documents are read, so a book whose chapters
+    or images are damaged still yields its metadata.
 
     Args:
         epub_path: Path to the .epub file.
@@ -31,9 +56,7 @@ def extract_metadata(epub_path: Path) -> dict | None:
         A dictionary with book metadata, or None if extraction fails.
     """
     try:
-        from ebooklib import epub
-
-        book = epub.read_epub(str(epub_path))
+        book = _read_package(epub_path)
 
         # Extract core metadata
         title = _text(book.title)

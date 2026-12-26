@@ -13,7 +13,7 @@ dependencies = [
     "ebooklib>=0.18",
     "beautifulsoup4>=4.12",
     "platformdirs>=4.0",
-    "sqlite-utils>=3.36",
+    "sqlite-utils>=4.0",
 ]
 
 [tool.poe.tasks]
