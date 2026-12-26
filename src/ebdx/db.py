@@ -15,6 +15,8 @@ from loguru import logger
 if TYPE_CHECKING:
     from sqlite_utils import Database
 
+    from ebdx.utils.file_stats import FileStats
+
 
 class InvalidQueryError(ValueError):
     """Raised when a search query cannot be parsed by SQLite FTS5.
@@ -887,15 +889,17 @@ def save_book(db: "Database", book_data: dict) -> SavedBook:
     return result
 
 
-def refresh_file_facts(db: "Database", path: str, *, size: int | None, mtime: str | None) -> None:
-    """Record a stored book's new size and modification time, and nothing else.
+def refresh_file_facts(db: "Database", path: str, facts: "FileStats") -> None:
+    """Record new facts about a stored book's file, and nothing else.
 
     For a file whose contents are unchanged. ``indexed_at`` is left alone
     because it dates the metadata, which has not been read again.
     """
     with db.atomic():
         db.execute(
-            "UPDATE books SET file_size = ?, file_mtime = ? WHERE path = ?", [size, mtime, path]
+            "UPDATE books SET file_size = ?, file_mtime = ?, content_hash = ?, fingerprint = ? "
+            "WHERE path = ?",
+            [*facts, path],
         )
 
 
@@ -1018,13 +1022,37 @@ _FILE_STATS_MIGRATION = Migration(
     ensure_schema=_ensure_file_stats_schema,
 )
 
-_MIGRATIONS = (_FILE_STATS_MIGRATION,)
+
+# Fingerprint migration.
+def _apply_fingerprint_migration(db: "Database") -> None:
+    """Add the nullable fingerprint column to existing book records.
+
+    Rows keep ``NULL`` until their file is next read. Their saved size and
+    modification time are still enough to skip an unchanged file.
+    """
+    db.execute("ALTER TABLE books ADD COLUMN fingerprint TEXT")
+
+
+def _ensure_fingerprint_schema(db: "Database") -> None:
+    """The fingerprint column is part of the core books schema."""
+
+
+_FINGERPRINT_MIGRATION = Migration(
+    target=3,
+    description="add zip fingerprints",
+    apply=_apply_fingerprint_migration,
+    adds={"books": {"fingerprint": AddedColumn(column_type=str)}},
+    ensure_schema=_ensure_fingerprint_schema,
+)
+
+_MIGRATIONS = (_FILE_STATS_MIGRATION, _FINGERPRINT_MIGRATION)
 _BOOKS_COLUMNS.update(
     {
         "file_size": int,
         "file_mtime": str,
         "content_hash": str,
         "indexed_at": str,
+        "fingerprint": str,
     }
 )
 _validate_migrations()

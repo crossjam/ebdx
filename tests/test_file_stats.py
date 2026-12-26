@@ -93,3 +93,22 @@ def test_get_file_stats_preserves_stat_fields_when_file_is_unreadable(tmp_path, 
         mtime=expected_mtime,
         content_hash=None,
     )
+
+
+def test_fingerprint_follows_the_archive_not_its_name_or_dates(tmp_path, make_epub):
+    """Copies share a fingerprint; a different book has another."""
+    original = make_epub("a.epub", title="A")
+    copy = tmp_path / "copy.epub"
+    copy.write_bytes(original.read_bytes())
+    other = make_epub("b.epub", title="B")
+
+    fingerprints = [
+        get_file_stats(path, hash_contents=False).fingerprint for path in (original, copy, other)
+    ]
+
+    assert None not in fingerprints
+    assert fingerprints[0] == fingerprints[1] != fingerprints[2]
+
+
+def test_fingerprint_is_unknown_for_a_file_that_is_not_a_zip(make_corrupt_epub):
+    assert get_file_stats(make_corrupt_epub()).fingerprint is None

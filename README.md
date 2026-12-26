@@ -73,10 +73,17 @@ $ ebdx index ~/books
 
 A file that cannot be read is counted under `Failed` and the run continues.
 
-An EPUB whose size or modification time has changed is hashed, and its metadata is read
-again only if the contents differ.
-A tool that rewrites a file while preserving both its size and its modification time
-hides the change from this check; `ebdx index --full` hashes every file and finds it.
+An EPUB whose size or modification time has changed is checked against a fingerprint of
+its zip directory, which lists every file inside with its checksum.
+Its metadata is read again only if the fingerprint differs.
+
+These checks read a few kilobytes per book, so they miss damage to a book’s contents
+that leaves its zip directory intact, and an edit that preserves both size and
+modification time.
+`ebdx index --full` reads and hashes every file, and finds both in books it has already
+hashed once.
+The SHA-256 is stored in `content_hash`, which is empty for a book that has never been
+indexed with `--full` or has changed since.
 
 On an SSD, `index` reads up to four files at once.
 On a spinning disk, or one it cannot identify (network shares, ZFS, btrfs, and systems

@@ -366,8 +366,8 @@ SHALL be unaffected in every case.
 ### Requirement: Index results identify unchanged files that were skipped
 
 The `index` command SHALL report the number of discovered files that were skipped
-because their saved size, modification time, and content hash matched the file facts
-observed before metadata extraction.
+because their contents were found to be unchanged: either their size and modification
+time matched the saved facts, or their fingerprint or content hash did.
 The result SHALL continue to distinguish newly indexed files, updated files, and
 failures from skipped files.
 
@@ -380,8 +380,8 @@ failures from skipped files.
 
 #### Scenario: A changed file is not reported as skipped
 
-- **WHEN** an EPUB’s saved size, modification time, or content hash differs from its
-  current file fact
+- **WHEN** an EPUB’s saved fingerprint or content hash is found to differ from its
+  current one
 - **THEN** the index result reports it as updated after a successful write, not as
   skipped
 
@@ -393,8 +393,8 @@ failures from skipped files.
 
 #### Scenario: A file without a content hash is never skipped
 
-- **WHEN** an EPUB’s metadata can be extracted and stored but its content hash cannot be
-  computed
+- **WHEN** an EPUB’s metadata can be extracted and stored but neither its fingerprint
+  nor its content hash can be computed
 - **THEN** it is reported as indexed or updated rather than failed, and every later run
   refreshes it rather than reporting it as skipped
 
@@ -561,3 +561,20 @@ SHALL report truncation on stderr.
 
 - **WHEN** more than 20 records exist and no explicit limit is supplied
 - **THEN** structured output contains 20 records and stderr reports the total
+
+### Requirement: Index options control verification and parallelism
+
+The `index` command SHALL accept `--full`, which reads and hashes the whole of every file, and `--jobs/-j N`,
+which sets how many files are read at once and rejects values below one. Without
+`--jobs`, it SHALL read several files at once only when the library's disk is known to be
+solid state. Both options SHALL apply equally to a dry run.
+
+#### Scenario: Unidentified or spinning disk
+
+- **WHEN** `index` runs without `--jobs` on a disk that spins or cannot be identified
+- **THEN** files are read one at a time
+
+#### Scenario: Solid-state disk
+
+- **WHEN** `index` runs without `--jobs` on a disk reported as solid state
+- **THEN** up to four files, and no more than the available CPUs, are read at once

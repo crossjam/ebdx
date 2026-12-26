@@ -69,14 +69,33 @@ Extraction SHALL return the available metadata for a readable EPUB, and SHALL si
 - **WHEN** extraction is attempted on a file that is not a valid EPUB
 - **THEN** failure is signalled to the caller and no exception escapes
 
+#### Scenario: Damaged contents do not hide the metadata
+
+- **WHEN** an EPUB's package metadata is readable but one of its chapters is missing or
+  damaged
+- **THEN** extraction returns its metadata
+
 ### Requirement: Indexing is idempotent over a library
 
-The `index` command SHALL walk the given root, resolve each EPUB path, and obtain its
-size, modification time, and SHA-256 content hash before metadata extraction. For a path
-with a stored record whose saved size, modification time, and content hash are all
-non-null and all match, it SHALL skip metadata extraction and storage. For every other
-readable EPUB, it SHALL extract metadata, confirm the file's facts are unchanged since
-they were obtained, and store the result against that file’s absolute path. Running it
+The `index` command SHALL walk the given root, resolve each EPUB path, and compare the
+file with its stored record. A record is comparable only if its saved size and
+modification time are non-null and it has a saved fingerprint or SHA-256 content hash.
+
+- If the size and modification time both match a comparable record, the file SHALL be
+  skipped without being opened, unless full verification was requested.
+- Otherwise the file's fingerprint SHALL be computed from its zip central directory and
+  length, without reading the rest of the file. Full verification SHALL also compute its
+  SHA-256 content hash.
+- If the contents match a comparable record, metadata extraction SHALL be skipped and
+  any changed facts SHALL be saved. Content hashes SHALL decide when both are known;
+  otherwise fingerprints SHALL.
+- Otherwise metadata SHALL be extracted and stored against the file's absolute path.
+
+Full verification SHALL NOT treat a file as unchanged if its content hash could not be
+computed.
+
+Before storing anything read from a file, indexing SHALL confirm that the file's size,
+modification time, and identity on disk are unchanged since before it was read. Running
 again over an unchanged library SHALL leave the number of stored books unchanged.
 
 #### Scenario: First run populates the library
@@ -88,24 +107,25 @@ again over an unchanged library SHALL leave the number of stored books unchanged
 
 - **WHEN** `index` is run a second time against the same unchanged directory after file
   facts were stored on the first run
-- **THEN** no metadata extraction is attempted for those files and the number of book
+- **THEN** none of those files is opened and the number of book
   records is the same as after the first run
 
 #### Scenario: A legacy row is refreshed rather than skipped
 
-- **WHEN** an existing book record is missing any of its saved size, modification
-  time, or content hash
+- **WHEN** an existing book record is missing its saved size, its saved modification
+  time, or both its fingerprint and its content hash
 - **THEN** indexing its path extracts metadata and records current file facts
 
 #### Scenario: Edited book is refreshed
 
-- **WHEN** an EPUB’s size, modification time, or content changes on disk and `index` is
+- **WHEN** an EPUB’s content changes on disk along with its size or modification time, and `index` is
   run again
 - **THEN** that file’s existing record is refreshed rather than skipped
 
 #### Scenario: A file that changes during extraction is deferred
 
-- **WHEN** an EPUB’s facts differ after metadata extraction from those obtained before it
+- **WHEN** an EPUB’s size, modification time, or identity on disk differs after it was read from
+  before
 - **THEN** nothing is stored for it, it is counted as failed, and a later run indexes
   the stable file
 
@@ -115,13 +135,32 @@ again over an unchanged library SHALL leave the number of stored books unchanged
   against the same database
 - **THEN** the indexed books are returned by matching queries
 
+#### Scenario: A touched file is not extracted again
+
+- **WHEN** an EPUB's modification time changes but its contents do not
+- **THEN** it is skipped after its fingerprint is compared, its saved modification time is refreshed, and the
+  next run skips it without opening it
+
+#### Scenario: Full verification finds a hidden change
+
+- **WHEN** an EPUB's contents change while its size and modification time do not, its
+  content hash was saved, and full verification is requested
+- **THEN** the change is detected and its record is refreshed
+
+#### Scenario: Damage behind an intact zip directory
+
+- **WHEN** a book's data is damaged without changing its zip directory
+- **THEN** an ordinary run skips it, and a full run detects the change if a content hash
+  was saved, refreshing the record if the metadata can still be read and otherwise
+  counting the file as failed and leaving its record unchanged
+
 ### Requirement: One bad file does not stop the run
 
 Indexing SHALL continue past any EPUB it cannot stat, read, hash, or store, and SHALL
 report per-run counts of files found, newly indexed, updated, skipped, and failed. A file
 is counted as failed only when the current run writes nothing for it, even if an earlier
-run's row for it is retained; a file written without some of its facts is counted as
-indexed or updated and is ineligible for later skips.
+run's row for it is retained; a file written without the facts needed to
+compare it is counted as indexed or updated and is ineligible for later skips.
 
 #### Scenario: Unreadable file is counted and skipped
 
@@ -132,8 +171,9 @@ indexed or updated and is ineligible for later skips.
 
 #### Scenario: A file that cannot be hashed is still indexed
 
-- **WHEN** an EPUB's metadata is extracted but its content hash cannot be computed
-- **THEN** it is stored with a `NULL` content hash, counted as indexed or updated, and
+- **WHEN** an EPUB's metadata is extracted but neither its fingerprint nor its content
+  hash can be computed
+- **THEN** it is stored with both `NULL`, counted as indexed or updated, and
   refreshed rather than skipped on every later run
 
 #### Scenario: Counts distinguish new from updated
@@ -164,3 +204,34 @@ predicted run, with `dry_run` true, and SHALL cause no durable changes.
 - **WHEN** indexing runs with a structured format and `--dry-run`
 - **THEN** stdout contains only the prediction record with `dry_run` true and creation
   or migration plans are explained on stderr
+
+### Requirement: Books are stored in batches without losing failure isolation
+
+Indexing SHALL store books in batched transactions, SHALL NOT hold a write transaction
+open while reading files, and SHALL count a book as indexed or updated only once its
+batch has committed.
+
+#### Scenario: One write fails
+
+- **WHEN** storing one book in a batch fails
+- **THEN** it is counted as failed and the other books in the batch are stored
+
+#### Scenario: A whole batch is rolled back
+
+- **WHEN** the database rolls back an entire batch
+- **THEN** every book in it is counted as failed and indexing continues
+
+#### Scenario: A run is interrupted
+
+- **WHEN** the user interrupts indexing
+- **THEN** the books whose readings had already been processed are stored
+
+### Requirement: Parallel reading does not affect results
+
+Indexing SHALL support reading several files at once. The counts, the stored records,
+and the order in which new books are stored SHALL NOT depend on how many.
+
+#### Scenario: Different thread counts agree
+
+- **WHEN** the same library is indexed into new databases with one and with several jobs
+- **THEN** both runs report the same counts and store the same books in the same order

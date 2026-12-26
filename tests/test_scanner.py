@@ -9,6 +9,7 @@ import io
 import os
 import sqlite3
 import threading
+import zipfile
 from types import SimpleNamespace
 
 import pytest
@@ -49,7 +50,9 @@ def test_scan_and_index_stores_an_extracted_epub(tmp_path, make_epub):
     assert rows[0]["path"] == str(epub_path.resolve())
     assert rows[0]["file_size"] == epub_path.stat().st_size
     assert rows[0]["file_mtime"] is not None
-    assert rows[0]["content_hash"] is not None
+    assert rows[0]["fingerprint"] is not None
+    # Hashing the whole file is left to a full run.
+    assert rows[0]["content_hash"] is None
     assert rows[0]["indexed_at"] is not None
 
     assert [hit["title"] for hit in search_books(db, "Dune")] == ["Dune"]
@@ -122,12 +125,12 @@ def test_incomplete_saved_facts_force_a_refresh(tmp_path, make_epub):
     scan_and_index(library, db)
 
     row = next(db["books"].rows)
-    db["books"].update(row["id"], {"content_hash": None})
+    db["books"].update(row["id"], {"content_hash": None, "fingerprint": None})
 
     stats = scan_and_index(library, db)
 
     assert stats == {"total": 1, "indexed": 0, "updated": 1, "skipped": 0, "failed": 0}
-    assert db["books"].get(row["id"])["content_hash"] is not None
+    assert db["books"].get(row["id"])["fingerprint"] is not None
 
 
 def test_editing_an_epub_refreshes_its_record(tmp_path, make_epub):
@@ -672,20 +675,25 @@ def test_an_interrupted_threaded_run_keeps_the_books_already_read(tmp_path, make
     assert _stored_titles(db_path) == {f"Book {i}" for i in range(6)}
 
 
-def test_a_new_file_is_hashed_once(tmp_path, make_epub, monkeypatch):
+@pytest.mark.parametrize(("full", "expected"), [(False, []), (True, ["a.epub"])])
+def test_a_new_file_is_hashed_once_and_only_by_a_full_run(
+    tmp_path, make_epub, monkeypatch, full, expected
+):
     make_epub("library/a.epub", title="A", author="AA")
     hashed = _count_hashes(monkeypatch)
 
-    scan_and_index(tmp_path / "library", get_database(tmp_path / "ebdx.db"))
+    db = get_database(tmp_path / "ebdx.db")
+    scan_and_index(tmp_path / "library", db, full=full)
 
-    assert hashed == ["a.epub"]
+    assert hashed == expected
+    assert (next(db["books"].rows)["content_hash"] is not None) == full
 
 
-def _indexed_library(tmp_path, make_epub):
+def _indexed_library(tmp_path, make_epub, *, full=False):
     """A library of one book that has been indexed once."""
     path = make_epub("library/a.epub", title="A", author="AA")
     db = get_database(tmp_path / "ebdx.db")
-    scan_and_index(tmp_path / "library", db)
+    scan_and_index(tmp_path / "library", db, full=full)
     return path, db
 
 
@@ -725,7 +733,7 @@ def test_an_unchanged_file_is_skipped_without_being_read(tmp_path, make_epub, mo
 def test_a_touched_file_has_its_facts_refreshed_without_extraction(
     tmp_path, make_epub, monkeypatch
 ):
-    path, db = _indexed_library(tmp_path, make_epub)
+    path, db = _indexed_library(tmp_path, make_epub, full=True)
     before = next(db["books"].rows)
     _touch(path)
 
@@ -739,20 +747,19 @@ def test_a_touched_file_has_its_facts_refreshed_without_extraction(
 
     assert plan_index(path.parent, db) == SKIPPED
     assert scan_and_index(path.parent, db) == SKIPPED
-    assert hashed == ["a.epub", "a.epub"]
+    assert hashed == []
 
     after = next(db["books"].rows)
     assert after["file_mtime"] != before["file_mtime"]
     assert after == {**before, "file_mtime": after["file_mtime"]}
 
-    # The refreshed facts let the next run skip it without reading it.
-    hashed.clear()
+    # The refreshed facts let the next run skip it without opening it.
+    monkeypatch.setattr(scanner, "get_file_stats", None)
     assert scan_and_index(path.parent, db) == SKIPPED
-    assert hashed == []
 
 
 def test_full_mode_finds_a_change_that_size_and_mtime_hide(tmp_path, make_epub):
-    path, db = _indexed_library(tmp_path, make_epub)
+    path, db = _indexed_library(tmp_path, make_epub, full=True)
     before = next(db["books"].rows)
     _change_contents_only(path)
 
@@ -768,6 +775,96 @@ def test_full_mode_hashes_an_unchanged_file_and_skips_it(tmp_path, make_epub, mo
 
     assert scan_and_index(path.parent, db, full=True) == SKIPPED
     assert hashed == ["a.epub"]
+
+
+def _damage_a_chapter(path):
+    """Alter the first member's data, which the zip directory does not reveal."""
+    contents = bytearray(path.read_bytes())
+    with zipfile.ZipFile(path) as archive:
+        chapter = next(i for i in archive.infolist() if i.filename.endswith("chapter.xhtml"))
+    contents[chapter.header_offset + 30 + len(chapter.filename) + 5] ^= 1
+    path.write_bytes(contents)
+
+
+def test_only_a_full_run_finds_damage_behind_an_intact_directory(tmp_path, make_epub):
+    path, db = _indexed_library(tmp_path, make_epub, full=True)
+    before = next(db["books"].rows)
+    _damage_a_chapter(path)
+
+    assert scan_and_index(path.parent, db) == SKIPPED
+    # The verified hash is kept, which is what lets the full run see the damage.
+    assert next(db["books"].rows)["content_hash"] == before["content_hash"]
+    assert scan_and_index(path.parent, db, full=True) == UPDATED
+    after = next(db["books"].rows)
+    assert after["fingerprint"] == before["fingerprint"]
+    assert after["content_hash"] != before["content_hash"]
+
+
+def test_a_changed_file_does_not_keep_its_old_hash(tmp_path, make_epub):
+    path, db = _indexed_library(tmp_path, make_epub, full=True)
+    make_epub("library/a.epub", title="A Second Edition", author="AA")
+
+    assert scan_and_index(path.parent, db) == UPDATED
+    assert next(db["books"].rows)["content_hash"] is None
+
+
+def test_a_full_run_adds_the_missing_hash_without_extraction(tmp_path, make_epub):
+    path, db = _indexed_library(tmp_path, make_epub)
+    before = next(db["books"].rows)
+
+    assert scan_and_index(path.parent, db, full=True) == SKIPPED
+    after = next(db["books"].rows)
+    assert after["content_hash"] is not None
+    assert after == {**before, "content_hash": after["content_hash"]}
+
+
+@pytest.mark.parametrize("previously_hashed", [True, False])
+def test_a_full_run_that_cannot_hash_a_file_does_not_call_it_unchanged(
+    tmp_path, make_epub, monkeypatch, previously_hashed
+):
+    path, db = _indexed_library(tmp_path, make_epub, full=previously_hashed)
+
+    from ebdx.utils import file_stats
+
+    def unreadable(_path):
+        raise OSError("bad sector")
+
+    monkeypatch.setattr(file_stats, "_compute_sha256", unreadable)
+    assert plan_index(path.parent, db, full=True) == UPDATED
+    assert scan_and_index(path.parent, db, full=True) == UPDATED
+    assert next(db["books"].rows)["content_hash"] is None
+
+
+def _without_fingerprints(db):
+    """Return a database to the version before fingerprints, hashes included."""
+    db.execute("ALTER TABLE books DROP COLUMN fingerprint")
+    db.execute("PRAGMA user_version = 2")
+    db.conn.close()
+
+
+def test_a_database_without_fingerprints_still_skips_unchanged_books(
+    tmp_path, make_epub, monkeypatch
+):
+    path, db = _indexed_library(tmp_path, make_epub, full=True)
+    before = next(db["books"].rows)
+    _without_fingerprints(db)
+    monkeypatch.setattr(scanner, "get_file_stats", None)
+
+    db_path = tmp_path / "ebdx.db"
+    assert plan_index(path.parent, get_database(db_path, read_only=True)) == SKIPPED
+    migrated = get_database(db_path)
+    assert next(migrated["books"].rows) == {**before, "fingerprint": None}
+    assert scan_and_index(path.parent, migrated) == SKIPPED
+
+
+def test_a_full_run_adds_fingerprints_to_a_migrated_database(tmp_path, make_epub):
+    path, db = _indexed_library(tmp_path, make_epub, full=True)
+    before = next(db["books"].rows)
+    _without_fingerprints(db)
+
+    migrated = get_database(tmp_path / "ebdx.db")
+    assert scan_and_index(path.parent, migrated, full=True) == SKIPPED
+    assert next(migrated["books"].rows) == before
 
 
 # --- progress display --------------------------------------------------------
