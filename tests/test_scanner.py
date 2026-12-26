@@ -4,15 +4,19 @@ These exercise ``scan_and_index`` against generated EPUBs and the real
 database layer, covering the path the ``ebdx index`` command takes.
 """
 
+import contextlib
 import io
+import os
 import sqlite3
+import threading
+from types import SimpleNamespace
 
 import pytest
 from conftest import terminal_frames
 from loguru import logger
 from rich.console import Console
 
-from ebdx import progress
+from ebdx import progress, scanner
 from ebdx.db import (
     SCHEMA_VERSION,
     UnindexableDatabaseError,
@@ -434,6 +438,336 @@ def test_plan_counts_a_symlink_to_an_indexed_file_as_an_update(tmp_path, make_ep
 
     assert planned == {"total": 2, "indexed": 1, "updated": 0, "skipped": 1, "failed": 0}
     assert planned == actual
+
+
+# --- batched writes ----------------------------------------------------------
+
+
+def _make_books(make_epub, count):
+    for i in range(count):
+        make_epub(f"library/book{i}.epub", title=f"Book {i}", author=f"Author {i}")
+
+
+def _fail_to_save(monkeypatch, title, *, before_raising=lambda db: None):
+    """Make storing one title fail after its row has been written."""
+    import ebdx.db as ebdx_db
+
+    save_book = ebdx_db.save_book
+
+    def failing(db, book):
+        saved = save_book(db, book)
+        if book["title"] == title:
+            before_raising(db)
+            raise sqlite3.OperationalError("injected")
+        return saved
+
+    monkeypatch.setattr(ebdx_db, "save_book", failing)
+
+
+def _count_hashes(monkeypatch):
+    """Record the name of every file whose contents are hashed."""
+    from ebdx.utils import file_stats
+
+    compute_sha256 = file_stats._compute_sha256
+    hashed = []
+
+    def counting(path):
+        hashed.append(path.name)
+        return compute_sha256(path)
+
+    monkeypatch.setattr(file_stats, "_compute_sha256", counting)
+    return hashed
+
+
+def _stored_titles(db_path):
+    """The titles a separate connection can see, so only committed ones."""
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        return {title for (title,) in conn.execute("SELECT title FROM books")}
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 5])
+def test_every_book_is_stored_whatever_the_batch_boundary(tmp_path, make_epub, monkeypatch, count):
+    monkeypatch.setattr(scanner, "_BATCH_SIZE", 2)
+    _make_books(make_epub, count)
+    db_path = tmp_path / "ebdx.db"
+
+    stats = scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert stats["indexed"] == count
+    assert _stored_titles(db_path) == {f"Book {i}" for i in range(count)}
+
+
+def test_an_old_batch_is_written_before_it_is_full(tmp_path, make_epub, monkeypatch):
+    monkeypatch.setattr(scanner, "_BATCH_SECONDS", 0.0)
+    _make_books(make_epub, 2)
+    db_path = tmp_path / "ebdx.db"
+    db = get_database(db_path)
+
+    import ebdx.extractor as extractor
+
+    extract_metadata = extractor.extract_metadata
+    seen = []
+
+    def extract(path):
+        seen.append(len(_stored_titles(db_path)))
+        return extract_metadata(path)
+
+    monkeypatch.setattr(extractor, "extract_metadata", extract)
+    scan_and_index(tmp_path / "library", db)
+
+    assert seen == [0, 1]
+
+
+def test_an_old_batch_is_written_even_if_no_more_books_join_it(
+    tmp_path, make_epub, make_corrupt_epub, monkeypatch
+):
+    """Skipped and failed files take time too, and may follow a book for minutes."""
+    make_epub("library/book0.epub", title="Book 0")
+    make_corrupt_epub("library/book1.epub")
+    make_epub("library/book2.epub", title="Book 2")
+    db_path = tmp_path / "ebdx.db"
+
+    import ebdx.extractor as extractor
+
+    now = 0.0
+    monkeypatch.setattr(scanner, "time", SimpleNamespace(monotonic=lambda: now))
+    extract_metadata = extractor.extract_metadata
+    stored_before = {}
+
+    def extract(path):
+        nonlocal now
+        stored_before[path.name] = _stored_titles(db_path)
+        if path.name == "book1.epub":
+            now += scanner._BATCH_SECONDS
+        return extract_metadata(path)
+
+    monkeypatch.setattr(extractor, "extract_metadata", extract)
+    scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert stored_before["book1.epub"] == set()
+    assert stored_before["book2.epub"] == {"Book 0"}
+
+
+def test_one_failed_write_does_not_lose_the_rest_of_its_batch(tmp_path, make_epub, monkeypatch):
+    _make_books(make_epub, 3)
+    _fail_to_save(monkeypatch, "Book 1")
+    db_path = tmp_path / "ebdx.db"
+
+    stats = scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert stats == {"total": 3, "indexed": 2, "updated": 0, "skipped": 0, "failed": 1}
+    assert _stored_titles(db_path) == {"Book 0", "Book 2"}
+
+
+def test_a_batch_sqlite_rolled_back_is_counted_as_failed(tmp_path, make_epub, monkeypatch):
+    """A full disk can undo the whole transaction, including books already written."""
+    _make_books(make_epub, 3)
+    _fail_to_save(monkeypatch, "Book 1", before_raising=lambda db: db.conn.rollback())
+    db_path = tmp_path / "ebdx.db"
+
+    stats = scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert stats == {"total": 3, "indexed": 0, "updated": 0, "skipped": 0, "failed": 3}
+    assert _stored_titles(db_path) == set()
+
+
+def test_an_interrupted_run_keeps_the_books_already_read(tmp_path, make_epub, monkeypatch):
+    _make_books(make_epub, 3)
+    db_path = tmp_path / "ebdx.db"
+
+    import ebdx.extractor as extractor
+
+    extract_metadata = extractor.extract_metadata
+
+    def interrupted(path):
+        if path.name == "book2.epub":
+            raise KeyboardInterrupt
+        return extract_metadata(path)
+
+    monkeypatch.setattr(extractor, "extract_metadata", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert _stored_titles(db_path) == {"Book 0", "Book 1"}
+
+
+def test_an_interrupt_during_a_write_keeps_that_batch(tmp_path, make_epub, monkeypatch):
+    """Ctrl-C rolls the transaction back, so the batch has to be written again."""
+    _make_books(make_epub, 3)
+    db_path = tmp_path / "ebdx.db"
+
+    import ebdx.db as ebdx_db
+
+    save_book = ebdx_db.save_book
+    interrupts = iter([KeyboardInterrupt])
+
+    def interrupted_once(db, book):
+        if book["title"] == "Book 1":
+            for interrupt in interrupts:
+                raise interrupt
+        return save_book(db, book)
+
+    monkeypatch.setattr(ebdx_db, "save_book", interrupted_once)
+    with pytest.raises(KeyboardInterrupt):
+        scan_and_index(tmp_path / "library", get_database(db_path))
+
+    assert _stored_titles(db_path) == {"Book 0", "Book 1", "Book 2"}
+
+
+# --- reading files -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("jobs", [1, 3])
+def test_the_thread_count_does_not_change_the_result(tmp_path, make_epub, make_corrupt_epub, jobs):
+    """Same counts and same storage order, and the dry run agrees with both."""
+    _make_books(make_epub, 12)
+    make_corrupt_epub("library/book5x.epub")
+    library = tmp_path / "library"
+    (library / "link.epub").symlink_to(library / "book0.epub")
+    expected = {"total": 14, "indexed": 12, "updated": 0, "skipped": 1, "failed": 1}
+
+    assert plan_index(library, None, jobs=jobs) == expected
+    db = get_database(tmp_path / "ebdx.db")
+    assert scan_and_index(library, db, jobs=jobs) == expected
+
+    stored = [row["path"] for row in db["books"].rows_where(order_by="id")]
+    assert stored == sorted(stored)
+
+
+def test_several_jobs_read_at_the_same_time(tmp_path, make_epub, monkeypatch):
+    _make_books(make_epub, 2)
+
+    import ebdx.extractor as extractor
+
+    extract_metadata = extractor.extract_metadata
+    both_reading = threading.Barrier(2, timeout=5)
+
+    def extract(path):
+        both_reading.wait()
+        return extract_metadata(path)
+
+    monkeypatch.setattr(extractor, "extract_metadata", extract)
+    stats = scan_and_index(tmp_path / "library", get_database(tmp_path / "ebdx.db"), jobs=2)
+
+    assert stats["indexed"] == 2
+
+
+def test_an_interrupted_threaded_run_keeps_the_books_already_read(tmp_path, make_epub, monkeypatch):
+    _make_books(make_epub, 9)
+    db_path = tmp_path / "ebdx.db"
+
+    import ebdx.extractor as extractor
+
+    extract_metadata = extractor.extract_metadata
+
+    def interrupted(path):
+        if path.name == "book6.epub":
+            raise KeyboardInterrupt
+        return extract_metadata(path)
+
+    monkeypatch.setattr(extractor, "extract_metadata", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        scan_and_index(tmp_path / "library", get_database(db_path), jobs=2)
+
+    assert _stored_titles(db_path) == {f"Book {i}" for i in range(6)}
+
+
+def test_a_new_file_is_hashed_once(tmp_path, make_epub, monkeypatch):
+    make_epub("library/a.epub", title="A", author="AA")
+    hashed = _count_hashes(monkeypatch)
+
+    scan_and_index(tmp_path / "library", get_database(tmp_path / "ebdx.db"))
+
+    assert hashed == ["a.epub"]
+
+
+def _indexed_library(tmp_path, make_epub):
+    """A library of one book that has been indexed once."""
+    path = make_epub("library/a.epub", title="A", author="AA")
+    db = get_database(tmp_path / "ebdx.db")
+    scan_and_index(tmp_path / "library", db)
+    return path, db
+
+
+def _touch(path):
+    """Change a file's modification time and nothing else."""
+    found = path.stat()
+    os.utime(path, ns=(found.st_atime_ns, found.st_mtime_ns + 5_000_000_000))
+
+
+def _change_contents_only(path):
+    """Alter one byte, keeping the size and modification time."""
+    found = path.stat()
+    contents = bytearray(path.read_bytes())
+    # Inside the last member's timestamp in the central directory, so the file
+    # stays a readable EPUB.
+    contents[contents.rindex(b"PK\x01\x02") + 12] ^= 1
+    path.write_bytes(contents)
+    os.utime(path, ns=(found.st_atime_ns, found.st_mtime_ns))
+
+
+SKIPPED = {"total": 1, "indexed": 0, "updated": 0, "skipped": 1, "failed": 0}
+UPDATED = {"total": 1, "indexed": 0, "updated": 1, "skipped": 0, "failed": 0}
+
+
+def test_an_unchanged_file_is_skipped_without_being_read(tmp_path, make_epub, monkeypatch):
+    path, db = _indexed_library(tmp_path, make_epub)
+    before = next(db["books"].rows)
+    hashed = _count_hashes(monkeypatch)
+
+    assert plan_index(path.parent, db) == SKIPPED
+    assert scan_and_index(path.parent, db) == SKIPPED
+
+    assert hashed == []
+    assert next(db["books"].rows) == before
+
+
+def test_a_touched_file_has_its_facts_refreshed_without_extraction(
+    tmp_path, make_epub, monkeypatch
+):
+    path, db = _indexed_library(tmp_path, make_epub)
+    before = next(db["books"].rows)
+    _touch(path)
+
+    import ebdx.extractor as extractor
+
+    def extraction_should_not_run(_path):
+        raise AssertionError("a touched EPUB was extracted")
+
+    monkeypatch.setattr(extractor, "extract_metadata", extraction_should_not_run)
+    hashed = _count_hashes(monkeypatch)
+
+    assert plan_index(path.parent, db) == SKIPPED
+    assert scan_and_index(path.parent, db) == SKIPPED
+    assert hashed == ["a.epub", "a.epub"]
+
+    after = next(db["books"].rows)
+    assert after["file_mtime"] != before["file_mtime"]
+    assert after == {**before, "file_mtime": after["file_mtime"]}
+
+    # The refreshed facts let the next run skip it without reading it.
+    hashed.clear()
+    assert scan_and_index(path.parent, db) == SKIPPED
+    assert hashed == []
+
+
+def test_full_mode_finds_a_change_that_size_and_mtime_hide(tmp_path, make_epub):
+    path, db = _indexed_library(tmp_path, make_epub)
+    before = next(db["books"].rows)
+    _change_contents_only(path)
+
+    assert scan_and_index(path.parent, db) == SKIPPED
+    assert plan_index(path.parent, db, full=True) == UPDATED
+    assert scan_and_index(path.parent, db, full=True) == UPDATED
+    assert next(db["books"].rows)["content_hash"] != before["content_hash"]
+
+
+def test_full_mode_hashes_an_unchanged_file_and_skips_it(tmp_path, make_epub, monkeypatch):
+    path, db = _indexed_library(tmp_path, make_epub)
+    hashed = _count_hashes(monkeypatch)
+
+    assert scan_and_index(path.parent, db, full=True) == SKIPPED
+    assert hashed == ["a.epub"]
 
 
 # --- progress display --------------------------------------------------------

@@ -6,6 +6,8 @@ does not read Calibre's ``calibre:series`` meta) rather than the value a
 fix would produce; that fix is out of scope for this change.
 """
 
+import zipfile
+
 import pytest
 from ebooklib import epub
 
@@ -110,3 +112,22 @@ def test_non_finite_series_index_is_dropped(make_epub, monkeypatch, raw, expecte
 
     assert md is not None
     assert md["series_index"] == expected
+
+
+def test_damaged_contents_do_not_hide_the_metadata(make_epub):
+    """Chapters are never read, so a book with an unreadable one still has a title.
+
+    This is also what notices if extraction goes back to loading whole books.
+    """
+    path = make_epub("damaged.epub", title="Dune", author="Frank Herbert")
+    with zipfile.ZipFile(path) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, content in members.items():
+            if not name.endswith("chapter.xhtml"):
+                archive.writestr(name, content)
+
+    metadata = extract_metadata(path)
+
+    assert metadata is not None
+    assert (metadata["title"], metadata["author"]) == ("Dune", "Frank Herbert")

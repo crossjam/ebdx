@@ -203,13 +203,19 @@ def _report_pending_work(db, database) -> list[str]:
 
 
 def _dry_run_index(
-    root: Path, database, *, using_default: bool, show_progress: bool = True
+    root: Path,
+    database,
+    *,
+    using_default: bool,
+    show_progress: bool = True,
+    jobs: int = 1,
+    full: bool = False,
 ) -> None:
     """Report what ``index`` would do, touching neither disk nor database.
 
-    A dry run walks the library and extracts from every file exactly as a real
-    run does, so it takes as long and shows the same display; only the label
-    and the summary wording distinguish the two.
+    A dry run walks the library and reads the same files a real run would, so
+    it takes about as long and shows the same display; only the label and the
+    summary wording distinguish the two.
     """
     from ebdx.db import describe_pending_schema_work, plan_mode
     from ebdx.scanner import plan_index
@@ -252,7 +258,9 @@ def _dry_run_index(
     for item in would_do:
         console.print(f"[yellow]Would:[/yellow] {item}")
 
-    stats = _inspect(database, plan_index, root, db, console, show_progress=show_progress)
+    stats = _inspect(
+        database, plan_index, root, db, console, show_progress=show_progress, jobs=jobs, full=full
+    )
 
     if output_format() != "table":
         emit([{**stats, "dry_run": True}], INDEX_FIELDS, single=True)
@@ -443,15 +451,30 @@ def discover(ctx: click.Context, paths: tuple[Path, ...], limit: int):
     default=None,
     help="Database path (default: XDG data directory)",
 )
+@click.option(
+    "--jobs",
+    "-j",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Files to read at once (default: up to 4 on a detected SSD, otherwise 1)",
+)
+@click.option(
+    "--full",
+    is_flag=True,
+    help="Hash every file instead of trusting an unchanged size and modification time",
+)
 @click.pass_context
-def index(ctx: click.Context, root: Path, database):
+def index(ctx: click.Context, root: Path, database, jobs: int | None, full: bool):
     """Index metadata from EPUB files in the specified directory.
 
     Recursively scans ROOT for .epub files, extracts their metadata,
     and stores it in a SQLite database with FTS5 search support.
     """
     from ebdx.scanner import scan_and_index
+    from ebdx.utils.storage import default_jobs
 
+    if jobs is None:
+        jobs = default_jobs(root)
     dry_run = _is_dry_run(ctx)
 
     using_default = database is None
@@ -465,14 +488,21 @@ def index(ctx: click.Context, root: Path, database):
     show_progress = _show_progress(ctx)
 
     if dry_run:
-        _dry_run_index(root, database, using_default=using_default, show_progress=show_progress)
+        _dry_run_index(
+            root,
+            database,
+            using_default=using_default,
+            show_progress=show_progress,
+            jobs=jobs,
+            full=full,
+        )
         return
 
     console.print(f"[cyan]Indexing EPUBs in:[/cyan] {root}")
     console.print(f"[cyan]Database:[/cyan] {database}")
 
     db = _open_database(database)
-    stats = scan_and_index(root, db, console, show_progress=show_progress)
+    stats = scan_and_index(root, db, console, show_progress=show_progress, jobs=jobs, full=full)
 
     if output_format() != "table":
         emit([{**stats, "dry_run": False}], INDEX_FIELDS, single=True)
