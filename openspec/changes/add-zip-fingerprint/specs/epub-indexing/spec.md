@@ -75,8 +75,9 @@ again over an unchanged library SHALL leave the number of stored books unchanged
 #### Scenario: Damage behind an intact zip directory
 
 - **WHEN** a book's data is damaged without changing its zip directory
-- **THEN** an ordinary run skips it, and a full run refreshes its record if an earlier
-  full run saved its content hash
+- **THEN** an ordinary run skips it, and a full run detects the change if a content hash
+  was saved, refreshing the record if the metadata can still be read and otherwise
+  counting the file as failed and leaving its record unchanged
 
 ### Requirement: One bad file does not stop the run
 

@@ -77,9 +77,11 @@ hash, and fingerprint while leaving its metadata and `indexed_at` unchanged.
 ### Requirement: Fingerprints are added without losing saved facts
 
 Opening a database from the version before fingerprints SHALL add the nullable field in
-place and SHALL keep every saved fact, so that unchanged books are still skipped.
+place and SHALL keep every saved fact, so that an unchanged book with a saved content
+hash is still skipped.
 
 #### Scenario: Unchanged books after the migration
 
 - **WHEN** such a database is migrated and its unchanged library is indexed again
-- **THEN** every book is skipped without being opened
+- **THEN** every book with a saved content hash is skipped without being opened, and any
+  other book is extracted and stored with its fingerprint
