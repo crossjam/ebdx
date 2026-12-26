@@ -15,8 +15,9 @@ fields.
 - Search matches any of a book's authors, and results show all of them.
 - The book's description is stored as plain text and searched.
 - Structured search records gain a `description` field. The table does not show it.
-- After an upgrade that adds metadata, the next `index` run re-reads each book once, even
-  if its file has not changed. Later runs skip unchanged files as before.
+- After an upgrade that adds metadata, the next `index` run re-reads each book beneath the
+  given root once, even if its file has not changed. Later runs skip unchanged files as
+  before.
 - The `search` help lists descriptions among the searched columns.
 - **BREAKING** (narrowly): the `author` field in search records can hold several names.
 
@@ -35,8 +36,8 @@ None.
 ## Impact
 
 - Code: `extractor.py`, `db.py` (schema version 4), `scanner.py`, `cli.py`, README.
-- Existing databases upgrade in place. The first `index` afterwards opens every book and
-  reports it as updated. At about 60 ms per book measured on a spinning disk, that is two
+- Existing databases upgrade in place. The first `index` afterwards opens every book
+  beneath its root and reports it as updated. At about 60 ms per book measured on a spinning disk, that is two
   to three minutes for 2,311 books.
 - That run also fills in the fingerprints that older rows lack.
 - Books match more queries than before. In a 227-book sample, `python` went from 10

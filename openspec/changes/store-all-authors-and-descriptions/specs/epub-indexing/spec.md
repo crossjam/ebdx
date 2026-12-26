@@ -43,8 +43,10 @@ modification time are non-null and it has a saved fingerprint or SHA-256 content
 
 A record SHALL note which version of the extracted metadata it holds. If that version is
 older than the one the tool now extracts, the file's metadata SHALL be extracted and stored
-whatever its saved facts say. If the file's size and modification time are unchanged, a
-saved content hash SHALL be kept.
+whatever its saved facts say. If the file's size and modification time are unchanged and no
+new content hash was computed, a saved one SHALL be kept. Only files beneath the given root
+are read, so records for books elsewhere keep their older metadata until their own root is
+indexed.
 
 Full verification SHALL NOT treat a file as unchanged if its content hash could not be
 computed.
@@ -113,8 +115,14 @@ again over an unchanged library SHALL leave the number of stored books unchanged
 
 - **WHEN** a library indexed by an earlier version is indexed after an upgrade that adds
   extracted metadata
-- **THEN** every readable book is reported as updated and holds the new metadata, and the
-  next run skips it without opening it
+- **THEN** every readable book beneath the given root is reported as updated and holds the
+  new metadata, and the next run over that root skips it without opening it
+
+#### Scenario: A refresh with full verification saves the new hash
+
+- **WHEN** a book due for a refresh has changed without its size or modification time
+  changing, and full verification is requested
+- **THEN** its record holds the content hash computed by that run
 
 #### Scenario: An interrupted refresh resumes
 

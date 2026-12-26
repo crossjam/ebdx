@@ -87,9 +87,11 @@ is older than the current one, whatever its size, date, fingerprint, or hash say
 - Because it is stored per book, an interrupted refresh resumes, and a book whose file is
   missing keeps what it has.
 - A refreshed book counts as `updated`, and its `indexed_at` changes.
-- If its size and modification time are unchanged, a saved content hash is kept. The file
-  was not shown to have changed, and discarding the hash would lose what `--full` compares
-  against.
+- If its size and modification time are unchanged and the run computed no hash, a saved one
+  is kept. The file was not shown to have changed, and discarding the hash would lose what
+  `--full` compares against. A hash that `--full` computes always replaces the saved one.
+- Only files beneath the root given to `index` are read. A library indexed from several
+  roots is refreshed as each one is indexed again.
 - Raising the constant is all a later release needs to do.
 
 **Alternative rejected:** clearing the saved sizes and dates in the migration. It triggers

@@ -25,9 +25,11 @@
 ## 3. Refreshing existing books
 
 - [ ] 3.1 Read a file's metadata when its stored version is out of date, in real and dry
-      runs; verify that an unchanged library is updated once and skipped on the next run
+      runs; verify that an unchanged library is updated once and skipped on the next run, and
+      that books outside the given root are left alone
 - [ ] 3.2 Keep the saved content hash when a refreshed file's size and modification time
-      are unchanged, and store the fingerprint; verify both after refreshing a migrated book
+      are unchanged and no hash was computed, and store the fingerprint; verify both after
+      refreshing a migrated book, and that a refresh under `--full` stores a differing hash
 - [ ] 3.3 Verify that an interrupted refresh resumes with only the remaining books, and that
       a file that cannot be read keeps its existing row
 - [ ] 3.4 Verify that a dry run against a version 3 database predicts the counts of the real
@@ -45,7 +47,8 @@
 
 ## 5. Documentation and measurement
 
-- [ ] 5.1 Update the README's searched columns, record fields, and upgrade note; verify its
+- [ ] 5.1 Update the README's searched columns, record fields, and upgrade note, which
+      says to index each root again; verify its
       examples against real output
 - [ ] 5.2 Index the 227-book sample from scratch and compare with the 0.9 s baseline; verify
       that it stays under 2 s
