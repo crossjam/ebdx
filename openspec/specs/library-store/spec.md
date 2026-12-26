@@ -45,7 +45,8 @@ Every book record SHALL carry the absolute filesystem path of the EPUB it was ex
 
 ### Requirement: Authors are stored once and reused
 
-The store SHALL keep one author record per distinct author name and SHALL link each book to its author record rather than duplicating the name.
+The store SHALL keep one author record per distinct author name and SHALL link each book to the record of each of its authors, in order and with the author's
+role. Saving a book again SHALL replace its earlier links.
 
 #### Scenario: Repeated author name reuses one record
 
@@ -57,9 +58,19 @@ The store SHALL keep one author record per distinct author name and SHALL link e
 - **WHEN** a book whose extracted author is empty is saved
 - **THEN** the book is stored and searching or listing it does not fail
 
+#### Scenario: A book with several authors
+
+- **WHEN** a book with two authors is saved
+- **THEN** it is linked to both author records, in the order given
+
+#### Scenario: A changed author list leaves nothing behind
+
+- **WHEN** a book is saved again with fewer or different authors
+- **THEN** it is linked only to the authors given
+
 ### Requirement: Full-text index tracks the book records
 
-The store SHALL maintain a full-text index over book title, author name, series, and tags that reflects the current contents of the book records after every insert, update, and delete.
+The store SHALL maintain a full-text index over book title, the names of all its authors, series, tags, and description that reflects the current contents of the book records after every insert, update, and delete.
 
 #### Scenario: New book becomes findable
 
@@ -227,8 +238,8 @@ When the store opens a database recorded at an earlier schema version that it kn
 migrate from, it SHALL bring the database to the current version by applying, in order, each
 migration step between the recorded version and the current one. Migration SHALL keep every
 stored book and author record, with its identifier and field values unchanged. A field that a
-step adds SHALL hold the empty value that extraction would give a book lacking that
-metadata, until the book is next indexed.
+step adds SHALL hold a value derived from data the store already has, or otherwise the empty value
+that extraction would give a book lacking that metadata, until the book is next indexed.
 
 Each step SHALL be atomic: its changes and the advance of the recorded version to that
 step's target SHALL take effect together or not at all. A step that fails SHALL leave the
@@ -286,7 +297,8 @@ later open SHALL resume from there.
 #### Scenario: Added fields are empty until re-indexed
 
 - **WHEN** a migration adds a field to book records and the library is then indexed
-- **THEN** the field is empty for every book immediately after the migration, and holds the
+- **THEN** a field that cannot be derived from stored data is empty for every book
+  immediately after the migration, and holds the
   extracted value for each book the index run wrote
 
 #### Scenario: A failing step leaves the last good version
@@ -317,10 +329,20 @@ hash, and fingerprint while leaving its metadata and `indexed_at` unchanged.
 
 Opening a database from the version before fingerprints SHALL add the nullable field in
 place and SHALL keep every saved fact, so that an unchanged book with a saved content
-hash is still skipped.
+hash can still be recognised as unchanged.
 
 #### Scenario: Unchanged books after the migration
 
 - **WHEN** such a database is migrated and its unchanged library is indexed again
-- **THEN** every book with a saved content hash is skipped without being opened, and any
-  other book is extracted and stored with its fingerprint
+- **THEN** each book is read once if its metadata is out of date, its saved content hash is
+  kept, and the next run skips it without opening it
+
+### Requirement: Existing authors survive the move to several authors
+
+Upgrading a database that stores one author per book SHALL keep that author as the book's
+first and only author until the book is next indexed.
+
+#### Scenario: Searching before the refresh
+
+- **WHEN** such a database is upgraded and searched before the library is indexed again
+- **THEN** each book is still found by, and shown with, the author it had
