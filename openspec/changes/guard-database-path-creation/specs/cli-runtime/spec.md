@@ -12,9 +12,10 @@ command given a path that neither exists nor carries such a suffix SHALL report 
 not create a database there, name the suffixes it accepts, and exit non-zero without creating
 anything.
 
-When a command reports that no database exists at the path it was given, the report SHALL
-identify the option that supplied the path, so a path absorbed from a mistyped option is
-visible as such rather than reading as a missing library.
+When a command, including any `sql` subcommand, reports that no database exists, the report
+SHALL say whether the path came from the database option or is the default location, so a
+path absorbed from a mistyped option is visible as such rather than reading as a missing
+library.
 
 #### Scenario: Explicit path is honoured
 
@@ -56,6 +57,11 @@ visible as such rather than reading as a missing library.
 - **WHEN** a reading command is given a database path that does not exist
 - **THEN** the report identifies both the path and the option that supplied it
 
+#### Scenario: A missing default database does not blame the option
+
+- **WHEN** a reading command is run with no database option and no default database exists
+- **THEN** the report identifies the path as the default location
+
 ## ADDED Requirements
 
 ### Requirement: Usage errors point at the option separator
@@ -64,7 +70,8 @@ An argument beginning with a dash is read as an option, so text a user meant as 
 claimed before the command sees it. This holds for one dash and for two: a short option may
 absorb the rest of the token as its value, and a two-dash token is read as a long option.
 When argument parsing rejects a command line carrying such a token, the error SHALL explain
-that text beginning with a dash is separated from options with `--`.
+that text beginning with a dash is separated from options with `--`. A command line that was
+parsed and then refused for another reason SHALL NOT carry that explanation.
 
 #### Scenario: A dashed argument is rejected
 
