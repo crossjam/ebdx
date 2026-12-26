@@ -367,7 +367,7 @@ SHALL be unaffected in every case.
 
 The `index` command SHALL report the number of discovered files that were skipped
 because their contents were found to be unchanged: either their size and modification
-time matched the saved facts, or their content hash did.
+time matched the saved facts, or their fingerprint or content hash did.
 The result SHALL continue to distinguish newly indexed files, updated files, and
 failures from skipped files.
 
@@ -380,7 +380,8 @@ failures from skipped files.
 
 #### Scenario: A changed file is not reported as skipped
 
-- **WHEN** an EPUB’s saved content hash is found to differ from its current one
+- **WHEN** an EPUB’s saved fingerprint or content hash is found to differ from its
+  current one
 - **THEN** the index result reports it as updated after a successful write, not as
   skipped
 
@@ -392,8 +393,8 @@ failures from skipped files.
 
 #### Scenario: A file without a content hash is never skipped
 
-- **WHEN** an EPUB’s metadata can be extracted and stored but its content hash cannot be
-  computed
+- **WHEN** an EPUB’s metadata can be extracted and stored but neither its fingerprint
+  nor its content hash can be computed
 - **THEN** it is reported as indexed or updated rather than failed, and every later run
   refreshes it rather than reporting it as skipped
 
@@ -563,7 +564,7 @@ SHALL report truncation on stderr.
 
 ### Requirement: Index options control verification and parallelism
 
-The `index` command SHALL accept `--full`, which hashes every file, and `--jobs/-j N`,
+The `index` command SHALL accept `--full`, which reads and hashes the whole of every file, and `--jobs/-j N`,
 which sets how many files are read at once and rejects values below one. Without
 `--jobs`, it SHALL read several files at once only when the library's disk is known to be
 solid state. Both options SHALL apply equally to a dry run.

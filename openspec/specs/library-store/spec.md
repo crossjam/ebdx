@@ -142,10 +142,13 @@ is refused by the database engine rather than by convention alone.
 
 ### Requirement: Book records retain file facts from successful index writes
 
-The store SHALL retain nullable `file_size`, `file_mtime`, `content_hash`, and
-`indexed_at` fields with every book record. `file_size` SHALL be the file size in bytes,
+The store SHALL retain nullable `file_size`, `file_mtime`, `content_hash`,
+`fingerprint`, and `indexed_at` fields with every book record. `file_size` SHALL be the file size in bytes,
 `file_mtime` and `indexed_at` SHALL be ISO-8601 UTC timestamps, and `content_hash` SHALL
-be a lowercase hexadecimal SHA-256 digest when available. `indexed_at` SHALL identify
+be a lowercase hexadecimal SHA-256 digest of the file when full verification computed
+one. It SHALL be kept while the file's fingerprint is unchanged and cleared when a
+changed file is stored without a new digest. `fingerprint` SHALL identify the file's zip
+central directory and length. `indexed_at` SHALL identify
 the successful write that recorded the metadata and file facts, not a later scan that
 skipped the file.
 
@@ -155,7 +158,7 @@ a SQLite `ALTER TABLE ... ADD COLUMN` default expression for that value.
 #### Scenario: A newly indexed book records its file facts
 
 - **WHEN** a readable EPUB is indexed successfully
-- **THEN** its book record contains its size, UTC modification time, SHA-256 hash, and
+- **THEN** its book record contains its size, UTC modification time, fingerprint, and
   the UTC time of that write
 
 #### Scenario: A changed book refreshes its facts and write time
@@ -174,6 +177,12 @@ a SQLite `ALTER TABLE ... ADD COLUMN` default expression for that value.
 - **WHEN** metadata and other file facts can be saved but computing the content hash is
   not available
 - **THEN** the record may retain `NULL` for `content_hash` without inventing a digest
+
+#### Scenario: A changed book loses its old hash
+
+- **WHEN** a book with a saved content hash changes and is indexed without full
+  verification
+- **THEN** its `content_hash` is `NULL`
 
 ### Requirement: File facts migrate without discarding history
 
@@ -196,15 +205,15 @@ pre-existing book and author record SHALL be retained.
 
 ### Requirement: The scanner can retrieve saved file facts by path
 
-The scanner SHALL read the saved size, modification time, and content hash of every
-stored book in one query, keyed by absolute path, without modifying any row. The result
+The scanner SHALL read the saved size, modification time, content hash, and
+fingerprint of every stored book in one query, keyed by absolute path, without modifying any row. The result
 SHALL distinguish a missing book record from one whose file-fact fields are unknown.
 
 #### Scenario: Saved facts are returned for a known path
 
 - **WHEN** the saved facts are read and a book's facts were saved
-- **THEN** its absolute path maps to the stored size, modification time, and content
-  hash, and the record is unchanged
+- **THEN** its absolute path maps to the stored size, modification time, content
+  hash, and fingerprint, and the record is unchanged
 
 #### Scenario: An unindexed path has no saved facts
 
@@ -296,10 +305,22 @@ later open SHALL resume from there.
 
 ### Requirement: File facts can be refreshed without rewriting a book
 
-The store SHALL be able to replace a book's saved size and modification time while
-leaving its metadata, content hash, and `indexed_at` unchanged.
+The store SHALL be able to replace a book's saved size, modification time, content
+hash, and fingerprint while leaving its metadata and `indexed_at` unchanged.
 
 #### Scenario: A touched file
 
 - **WHEN** a stored EPUB's modification time has changed but its contents have not
 - **THEN** its record holds the new modification time and is otherwise unchanged
+
+### Requirement: Fingerprints are added without losing saved facts
+
+Opening a database from the version before fingerprints SHALL add the nullable field in
+place and SHALL keep every saved fact, so that an unchanged book with a saved content
+hash is still skipped.
+
+#### Scenario: Unchanged books after the migration
+
+- **WHEN** such a database is migrated and its unchanged library is indexed again
+- **THEN** every book with a saved content hash is skipped without being opened, and any
+  other book is extracted and stored with its fingerprint
