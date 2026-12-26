@@ -818,10 +818,11 @@ def test_a_full_run_adds_the_missing_hash_without_extraction(tmp_path, make_epub
     assert after == {**before, "content_hash": after["content_hash"]}
 
 
+@pytest.mark.parametrize("previously_hashed", [True, False])
 def test_a_full_run_that_cannot_hash_a_file_does_not_call_it_unchanged(
-    tmp_path, make_epub, monkeypatch
+    tmp_path, make_epub, monkeypatch, previously_hashed
 ):
-    path, db = _indexed_library(tmp_path, make_epub, full=True)
+    path, db = _indexed_library(tmp_path, make_epub, full=previously_hashed)
 
     from ebdx.utils import file_stats
 
@@ -829,6 +830,7 @@ def test_a_full_run_that_cannot_hash_a_file_does_not_call_it_unchanged(
         raise OSError("bad sector")
 
     monkeypatch.setattr(file_stats, "_compute_sha256", unreadable)
+    assert plan_index(path.parent, db, full=True) == UPDATED
     assert scan_and_index(path.parent, db, full=True) == UPDATED
     assert next(db["books"].rows)["content_hash"] is None
 

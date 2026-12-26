@@ -7,7 +7,7 @@ for indexing into the database.
 
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Container, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
@@ -136,6 +136,21 @@ class _Reading(NamedTuple):
     problem: str | None = None
 
 
+def _is_current(
+    reading: _Reading, saved_facts: dict[str, FileStats], stored: Container[str]
+) -> bool:
+    """Whether a file's record needs no writing.
+
+    Metadata is read only when a file could not be shown to be unchanged, so it
+    has to be stored even if the facts happen to match: they also match when a
+    full run fails to hash a file that never had a hash. The exception is a path
+    this run has already ``stored``, reached again through a symlink.
+    """
+    if reading.metadata is not None and reading.resolved not in stored:
+        return False
+    return _facts_match(saved_facts.get(reading.resolved), reading.facts)
+
+
 def _file_version(path: Path) -> tuple[int, int, int] | None:
     """Identify the version of a file on disk, without reading its contents."""
     try:
@@ -237,6 +252,7 @@ class _BookWriter:
         self._saved_facts = saved_facts
         self._pending: dict[str, _Reading] = {}
         self._oldest = 0.0
+        self.stored: set[str] = set()
 
     def is_pending(self, resolved: str) -> bool:
         """Whether a book at this path is waiting to be stored."""
@@ -325,6 +341,7 @@ class _BookWriter:
             # A second path resolving to this file (for example, a symlink)
             # sees the facts just written and can skip extraction too.
             self._saved_facts[resolved] = batch[resolved].facts
+            self.stored.add(resolved)
 
 
 def scan_and_index(
@@ -400,7 +417,7 @@ def scan_and_index(
                     # a messy library, and --quiet is meant to hide it.
                     logger.warning(reading.problem)
                     stats["failed"] += 1
-                elif _facts_match(saved_facts.get(reading.resolved), reading.facts):
+                elif _is_current(reading, saved_facts, writer.stored):
                     stats["skipped"] += 1
                 else:
                     writer.add(reading)
@@ -466,6 +483,7 @@ def plan_index(
         return stats
 
     known_paths: set[str] = set()
+    stored: set[str] = set()
     saved_facts: dict[str, FileStats] = {}
     if mode == "compare" and db is not None:
         known_paths = {row[0] for row in db.execute("SELECT path FROM books")}
@@ -480,9 +498,7 @@ def plan_index(
             if reading.problem is not None:
                 logger.warning(reading.problem)
                 stats["failed"] += 1
-            elif reading.metadata is None or _facts_match(
-                saved_facts.get(reading.resolved), reading.facts
-            ):
+            elif reading.metadata is None or _is_current(reading, saved_facts, stored):
                 stats["skipped"] += 1
             else:
                 stats["updated" if reading.resolved in known_paths else "indexed"] += 1
@@ -490,6 +506,7 @@ def plan_index(
                 # path by now, so a later file resolving to it -- a symlink
                 # beside its target, say -- is not a second insert.
                 known_paths.add(reading.resolved)
+                stored.add(reading.resolved)
                 saved_facts[reading.resolved] = reading.facts
 
     return stats
