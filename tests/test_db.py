@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 import sqlite_utils
-from conftest import downgrade_database
+from conftest import downgrade_database, stored_files
 from loguru import logger
 
 from ebdx import db as db_module
@@ -82,7 +82,7 @@ def test_data_survives_reopen(tmp_path):
     db.conn.close()
 
     reopened = get_database(str(db_path))
-    rows = list(reopened["books"].rows)
+    rows = stored_files(reopened)
     assert len(rows) == 1
     assert rows[0]["title"] == "Dune"
     assert rows[0]["path"] == "/library/dune.epub"
@@ -120,9 +120,9 @@ def test_fresh_database_leaves_indexed_at_to_the_writer(tmp_path):
     assert db["books"].get(stamped.id)["indexed_at"] == "2026-10-05T12:00:00Z"
 
 
-def test_books_path_has_unique_index(tmp_path):
+def test_a_path_identifies_one_file(tmp_path):
     db = get_database(str(tmp_path / "ebdx.db"))
-    assert any(ix.unique and ix.columns == ["path"] for ix in db["books"].indexes)
+    assert db["book_files"].pks == ["path"]
 
 
 def test_pre_path_database_is_rebuilt(tmp_path):
@@ -138,7 +138,7 @@ def test_pre_path_database_is_rebuilt(tmp_path):
     legacy.conn.close()
 
     db = get_database(str(db_path))
-    assert "path" in db["books"].columns_dict
+    assert "path" in db["book_files"].columns_dict
     assert db["books"].count == 0  # rebuilt from scratch, old row gone
     assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
@@ -191,13 +191,12 @@ def test_fts_drops_deleted_book(tmp_path):
     assert _match_count(db, "Ephemeral") == 0
 
 
-def test_duplicate_path_violates_unique_index(tmp_path):
+def test_duplicate_path_violates_the_primary_key(tmp_path):
     """The schema constraint holds even for a direct insert that bypasses save_book."""
     db = get_database(str(tmp_path / "ebdx.db"))
-    db["authors"].insert({"name": "Frank Herbert"})
-    db["books"].insert({"path": "/dup.epub", "title": "A", "author_id": 1})
+    db["book_files"].insert({"path": "/dup.epub", "book_id": 1})
     with pytest.raises(sqlite3.IntegrityError):
-        db["books"].insert({"path": "/dup.epub", "title": "B", "author_id": 1})
+        db["book_files"].insert({"path": "/dup.epub", "book_id": 2})
 
 
 # --- §3: path-keyed persistence ---------------------------------------------
@@ -258,9 +257,9 @@ def test_save_book_accepts_a_path_object(tmp_path):
     db = get_database(str(tmp_path / "ebdx.db"))
     epub_path = tmp_path / "sub" / "dune.epub"
 
-    saved = save_book(db, _book(path=epub_path))
+    save_book(db, _book(path=epub_path))
 
-    assert db["books"].get(saved.id)["path"] == str(epub_path.resolve())
+    assert stored_files(db)[0]["path"] == str(epub_path.resolve())
 
 
 def test_relative_path_is_stored_absolute(tmp_path, monkeypatch):
@@ -268,9 +267,9 @@ def test_relative_path_is_stored_absolute(tmp_path, monkeypatch):
     (tmp_path / "library").mkdir()
     monkeypatch.chdir(tmp_path)
 
-    saved = save_book(db, _book(path="library/dune.epub"))
+    save_book(db, _book(path="library/dune.epub"))
 
-    stored = db["books"].get(saved.id)["path"]
+    stored = stored_files(db)[0]["path"]
     assert Path(stored).is_absolute()
     assert stored == str((tmp_path / "library" / "dune.epub").resolve())
 
@@ -912,28 +911,47 @@ def test_pending_work_reports_a_missing_trigger(tmp_path):
     assert any("books_ai" in item for item in work)
 
 
-def test_pending_work_reports_a_missing_path_index(tmp_path):
+def test_a_missing_files_table_is_pending_work_and_repairable(tmp_path):
     db_path = tmp_path / "ebdx.db"
     db = get_database(str(db_path))
-    save_book(db, _book(path="/library/dune.epub", title="Dune"))
-    db.execute("DROP INDEX idx_books_path")
+    save_book(db, _book())
+    db.execute("DROP TABLE book_files")
     db.conn.close()
 
-    work = describe_pending_schema_work(get_database(str(db_path), read_only=True))
+    reopened = get_database(str(db_path), read_only=True)
 
-    assert any("books.path" in item for item in work)
+    assert describe_pending_schema_work(reopened) == ["create the book_files table"]
+    assert would_repair_search(reopened)
+    assert plan_mode(reopened).mode == "compare"
 
 
-def test_duplicate_paths_make_the_layout_unusable(tmp_path):
-    """A real open cannot recreate the unique index over duplicate paths."""
+def test_duplicate_paths_make_an_earlier_layout_unusable(tmp_path):
+    """A real open cannot record one path as two files."""
     db_path = tmp_path / "ebdx.db"
     db = get_database(str(db_path))
-    save_book(db, _book(path="/library/dune.epub", title="Dune"))
-    db.execute("DROP INDEX idx_books_path")
-    db.execute("INSERT INTO books (path, title, author_id) VALUES ('/library/dune.epub', 'Dup', 1)")
-    db.conn.close()
+    save_book(db, _book())
+    downgrade_database(db, 4)
+    conn = sqlite3.connect(db_path)
+    conn.execute("DROP INDEX idx_books_path")
+    conn.execute("INSERT INTO books (path, title) VALUES ('/library/dune.epub', 'Dup')")
+    conn.commit()
+    conn.close()
 
     assert plan_mode(get_database(str(db_path), read_only=True)).mode == "unusable"
+    with pytest.raises(sqlite3.IntegrityError):
+        get_database(str(db_path))
+
+
+def test_a_files_table_that_allows_duplicate_paths_is_unusable(tmp_path):
+    db_path = tmp_path / "ebdx.db"
+    db = get_database(str(db_path))
+    db.execute("ALTER TABLE book_files RENAME TO old")
+    db.execute("CREATE TABLE book_files AS SELECT * FROM old")
+    db.conn.close()
+
+    readonly = get_database(str(db_path), read_only=True)
+    assert plan_mode(readonly).mode == "unusable"
+    assert "not unique" in (unrecognised_structure(readonly) or "")
 
 
 def test_would_repair_search_is_false_for_a_newer_layout(tmp_path):
@@ -1031,8 +1049,8 @@ def test_file_stats_migration_opens_an_existing_version_1_database(tmp_path):
     migrated = get_database(str(db_path))
 
     assert migrated.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-    row = migrated["books"].get(book_id)
-    assert row["title"] == "Dune"
+    (row,) = stored_files(migrated)
+    assert (row["book_id"], row["title"], row["path"]) == (book_id, "Dune", "/d.epub")
     # Facts and indexing time for a legacy row are unknown until it is re-indexed.
     assert {column: row[column] for column in ("file_size", "file_mtime", "content_hash")} == {
         "file_size": None,
@@ -1460,9 +1478,12 @@ def test_descriptions_are_indexed_updated_and_removed(tmp_path):
     assert left.fetchone() == (0,)
 
 
+SCHEMA_TABLES = ("books", "authors", "book_authors", "book_files")
+
+
 def _schema(db):
     """Every table, index, and trigger, ignoring how its SQL was laid out."""
-    columns = {table: db[table].columns for table in ("books", "authors", "book_authors")}
+    columns = {table: db[table].columns for table in SCHEMA_TABLES}
     objects = {
         (row[0], row[1])
         for row in db.execute("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
@@ -1490,10 +1511,9 @@ def test_a_version_3_library_keeps_its_rows_and_stays_searchable(tmp_path):
     assert records == [], "an expected rebuild was reported as damage"
     assert list(migrated["authors"].rows) == authors
     new = {"description": "", "metadata_version": 0}
-    assert list(migrated["books"].rows) == [
-        {**books[0], "author": "Frank Herbert", **new},
-        {**books[1], "author": "", **new},
-    ]
+    files = {row["id"]: row for row in stored_files(migrated)}
+    for book, author in zip(books, ["Frank Herbert", ""], strict=True):
+        assert files[book["id"]] == {**book, "book_id": book["id"], "author": author, **new}
     assert _links(migrated, books[0]["id"]) == [("Frank Herbert", "")]
     assert _links(migrated, books[1]["id"]) == []
     assert _hits(migrated, "Herbert") == ["Dune"]

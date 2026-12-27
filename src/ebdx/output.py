@@ -59,6 +59,13 @@ def emit(records: list[dict], fields: tuple[str, ...], *, single: bool = False) 
         for row in records:
             click.echo(json.dumps(row, ensure_ascii=False, allow_nan=False))
     elif fmt == "csv":
+        records = [
+            {
+                key: json.dumps(value, ensure_ascii=False) if isinstance(value, list) else value
+                for key, value in row.items()
+            }
+            for row in records
+        ]
         ctx = click.get_current_context()
         if (ctx.find_object(dict) or {}).get("safe_csv", True):
             records = [

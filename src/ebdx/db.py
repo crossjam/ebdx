@@ -5,9 +5,11 @@ Provides database connection management and query functions
 for indexing and searching EPUB metadata using sqlite_utils.
 """
 
+import json
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
 
 from loguru import logger
@@ -27,7 +29,7 @@ class InvalidQueryError(ValueError):
 
 
 class AddedColumn(NamedTuple):
-    """Complete current-schema definition for a migration-added column."""
+    """Complete definition for a column that a migration adds or removes."""
 
     column_type: type
     not_null: bool = False
@@ -45,7 +47,8 @@ class Migration(NamedTuple):
     because it may run inside the atomic FTS repair transaction. A step that
     changes what the full-text index reads must drop it with :func:`_drop_fts`
     and set ``rebuilds_search=True``, so the next schema setup recreates and
-    refills it.
+    refills it. ``removes`` names the columns the step drops, so that the
+    layouts of earlier versions are still recognised.
     """
 
     target: int
@@ -54,6 +57,7 @@ class Migration(NamedTuple):
     adds: Mapping[str, Mapping[str, AddedColumn]]
     ensure_schema: Callable[["Database"], None]
     rebuilds_search: bool = False
+    removes: Mapping[str, Mapping[str, AddedColumn]] = MappingProxyType({})
 
 
 # Version 1 is the first layout with path-keyed book identity. Older databases
@@ -91,7 +95,6 @@ _AUTHORS_COLUMNS = {"id": int, "name": str}
 # layout missing any of these is recognised as one this build cannot write to.
 _BOOKS_COLUMNS = {
     "id": int,
-    "path": str,
     "title": str,
     "author_id": int,
     "series": str,
@@ -103,18 +106,29 @@ _BOOKS_COLUMNS = {
     "tags": str,
 }
 
+# Where the files of each book are, and the facts that tell whether one has
+# changed. Created by a migration step, for new databases too.
+_BOOK_FILES_COLUMNS: dict[str, type] = {
+    "path": str,
+    "book_id": int,
+    "file_size": int,
+    "file_mtime": str,
+    "content_hash": str,
+    "fingerprint": str,
+}
+
 
 def _validate_migration_columns() -> None:
-    """Ensure core added-column metadata matches the fresh schema maps."""
-    current = {"books": _BOOKS_COLUMNS, "authors": _AUTHORS_COLUMNS}
+    """Ensure core added-column metadata matches the layout each step produces."""
     for migration in _MIGRATIONS:
+        produced = _expected_columns_at_version(migration.target)
         for table, columns in migration.adds.items():
-            if table not in current:
+            if table not in produced:
                 continue
             for name, definition in columns.items():
-                if current[table].get(name) is not definition.column_type:
+                if produced[table].get(name) is not definition.column_type:
                     raise ValueError(
-                        f"migration {migration.target} adds {table}.{name}, but the current "
+                        f"migration {migration.target} adds {table}.{name}, but the "
                         "schema column map does not have its declared type"
                     )
 
@@ -438,11 +452,9 @@ def plan_mode(db: "Database") -> PlanMode:
         )
         return PlanMode("unusable", f"{described} at schema version {version}")
 
-    if not _path_index_usable(db):
-        return PlanMode(
-            "unusable",
-            "books.path holds duplicates, so the unique index on it cannot be created",
-        )
+    problem = _path_problem(db)
+    if problem:
+        return PlanMode("unusable", problem)
 
     if "books" not in tables:
         # Created whole by a real open, so every readable file is an insert.
@@ -458,24 +470,29 @@ def plan_mode(db: "Database") -> PlanMode:
     return PlanMode("compare", "")
 
 
-def _path_index_usable(db: "Database") -> bool:
-    """False only when the unique index on ``books.path`` could not be created.
+def _path_problem(db: "Database") -> str | None:
+    """Why paths cannot identify files in this database, or None if they can.
 
-    A missing index is ordinarily recreated on open and is reported as pending
-    work. It cannot be recreated if the rows already hold duplicate paths, and
-    a real open fails there.
+    Paths are unique in ``book_files``. Before that table existed they were
+    unique in ``books``, and duplicates there make the upgrade fail.
     """
-    if "books" not in db.table_names() or "path" not in db["books"].columns_dict:
-        return True  # nothing to index yet, or already rejected as unusable
-    if _has_path_index(db):
-        return True
+    tables = db.table_names()
+    if "book_files" in tables:
+        table = db["book_files"]
+        if table.pks == ["path"] or _has_unique_path_index(db, "book_files"):
+            return None
+        return "paths in the book_files table are not unique"
+    if "books" not in tables or "path" not in db["books"].columns_dict:
+        return None  # nothing stored yet, or already rejected as unusable
+    if _has_unique_path_index(db, "books"):
+        return None
     row = db.execute("SELECT 1 FROM books GROUP BY path HAVING count(*) > 1 LIMIT 1").fetchone()
-    return row is None
+    return None if row is None else "books.path holds duplicates, so the upgrade would fail"
 
 
-def _has_path_index(db: "Database") -> bool:
-    """Whether the unique index on ``books.path`` exists."""
-    return any(ix.unique and ix.columns == ["path"] for ix in db["books"].indexes)
+def _has_unique_path_index(db: "Database", table: str) -> bool:
+    """Whether a unique index covers exactly the ``path`` of a table."""
+    return any(ix.unique and ix.columns == ["path"] for ix in db[table].indexes)
 
 
 def _missing_triggers(db: "Database") -> list[str]:
@@ -487,11 +504,22 @@ def _missing_triggers(db: "Database") -> list[str]:
 
 
 def _expected_columns_at_version(version: int) -> dict[str, dict[str, type]]:
-    """Return the books/authors columns defined by an on-disk version."""
-    expected = {"books": dict(_BOOKS_COLUMNS), "authors": dict(_AUTHORS_COLUMNS)}
-    for migration in _MIGRATIONS:
+    """Return the core tables' columns as defined by an on-disk version.
+
+    Later steps are undone newest first, so a column that one step added and
+    another removed is present only between the two.
+    """
+    expected: dict[str, dict[str, type]] = {
+        "books": dict(_BOOKS_COLUMNS),
+        "authors": dict(_AUTHORS_COLUMNS),
+    }
+    for migration in reversed(_MIGRATIONS):
         if migration.target <= version:
-            continue
+            break
+        for table, columns in migration.removes.items():
+            if table in expected:
+                for name, definition in columns.items():
+                    expected[table][name] = definition.column_type
         for table, columns in migration.adds.items():
             if table in expected:
                 for column in columns:
@@ -508,7 +536,10 @@ def _missing_schema_columns(db: "Database", version: int | None = None) -> dict[
     if version is None:
         version = db.execute("PRAGMA user_version").fetchone()[0]
     missing = {}
-    for table, expected in _expected_columns_at_version(version).items():
+    layout = _expected_columns_at_version(version)
+    if version >= _BOOK_FILES_VERSION:
+        layout["book_files"] = _BOOK_FILES_COLUMNS
+    for table, expected in layout.items():
         if table not in db.table_names():
             continue
         present = set(db[table].columns_dict)
@@ -521,8 +552,8 @@ def _missing_schema_columns(db: "Database", version: int | None = None) -> dict[
 def unrecognised_structure(db: "Database") -> str | None:
     """Why this database's structure is not the one this build writes, or None.
 
-    Structure only -- the tables, their columns, and the unique index over
-    ``books.path``. Deliberately not the recorded version: a database at a
+    Structure only -- the tables, their columns, and that paths are unique.
+    Deliberately not the recorded version: a database at a
     newer version with the expected structure is left alone by a real open and
     still reads correctly, so reading commands may use it.
     """
@@ -537,9 +568,7 @@ def unrecognised_structure(db: "Database") -> str | None:
             for table, columns in missing.items()
         )
         return f"{described} at schema version {version}"
-    if not _path_index_usable(db):
-        return "books.path holds duplicates, so the unique index on it cannot be created"
-    return None
+    return _path_problem(db)
 
 
 def would_fail_to_open(db: "Database") -> bool:
@@ -586,7 +615,9 @@ def would_repair_search(db: "Database") -> bool:
     if any(migration.target > version and migration.rebuilds_search for migration in _MIGRATIONS):
         return True  # a pending migration rebuilds the index definition
     if "authors" not in tables:
-        return True  # created on open; the search joins against it
+        return True  # created on open
+    if "book_files" not in tables:
+        return True  # created on open; the search reads it
     return not _fts_index_is_intact(db)
 
 
@@ -624,6 +655,8 @@ def describe_pending_schema_work(db: "Database") -> list[str]:
     if "authors" not in tables:
         # Created on open like any other managed table; the search join needs it.
         work.append("create the authors table")
+    if "book_files" not in tables and version >= _BOOK_FILES_VERSION:
+        work.append("create the book_files table")
     if not _fts_index_is_intact(db):
         # Rebuilding the index drops and recreates its triggers too, so they
         # are not listed separately here.
@@ -635,9 +668,6 @@ def describe_pending_schema_work(db: "Database") -> list[str]:
         absent = _missing_triggers(db)
         if absent:
             work.append(f"recreate the search index triggers {', '.join(absent)}")
-
-    if not _has_path_index(db):
-        work.append("create the unique index on books.path")
 
     return work
 
@@ -712,6 +742,7 @@ def _drop_fts(db: "Database") -> None:
 def _drop_schema(db: "Database") -> None:
     """Drop every ebdx-managed trigger, table, and index."""
     _drop_fts(db)
+    db["book_files"].drop(ignore=True)
     db["book_authors"].drop(ignore=True)
     db["books"].drop(ignore=True)
     db["authors"].drop(ignore=True)
@@ -741,9 +772,12 @@ def _create_core_tables(
     books_columns: Mapping[str, type],
     authors_columns: Mapping[str, type],
 ) -> None:
-    """Create the core tables and path index for a specified layout version."""
+    """Create the core tables for a specified layout version."""
+    has_path = "path" in books_columns  # before files had a table of their own
     authors_not_null, authors_defaults = _core_column_options("authors", authors_columns, ["name"])
-    books_not_null, books_defaults = _core_column_options("books", books_columns, ["title", "path"])
+    books_not_null, books_defaults = _core_column_options(
+        "books", books_columns, ["title", "path"] if has_path else ["title"]
+    )
     db["authors"].create(
         dict(authors_columns),
         pk="id",
@@ -759,7 +793,8 @@ def _create_core_tables(
         foreign_keys=["author_id"],
         if_not_exists=True,
     )
-    db["books"].create_index(["path"], unique=True, if_not_exists=True)
+    if has_path:
+        db["books"].create_index(["path"], unique=True, if_not_exists=True)
 
 
 def _create_schema(db: "Database") -> None:
@@ -827,15 +862,40 @@ class SavedBook(NamedTuple):
     """Outcome of :func:`save_book`."""
 
     id: int
-    created: bool  # True when a new row was inserted, False when one was updated
+    created: bool  # True when neither the path nor the contents were known
 
 
-def save_book(db: "Database", book_data: dict) -> SavedBook:
-    """Insert or update one book, keyed by its filesystem path.
+def _find_book(db: "Database", path: str, fingerprint: str | None) -> int | None:
+    """Return the book that a file with these contents belongs to, if any.
 
-    The book is identified by ``book_data["path"]``. If a row with that path
-    already exists it is updated in place and keeps its id; otherwise a new
-    row is inserted. The author is looked up or created by name.
+    That is the book holding the same contents. Failing that, contents not
+    seen before replace those of the book at this path, unless the book has
+    other files, which still hold what it describes.
+    """
+    if fingerprint is not None:
+        match = db.execute(
+            "SELECT book_id FROM book_files WHERE fingerprint = ? LIMIT 1", [fingerprint]
+        ).fetchone()
+        if match:
+            return match[0]
+    match = db.execute(
+        """
+        SELECT book_id FROM book_files f WHERE path = ? AND NOT EXISTS (
+            SELECT 1 FROM book_files other WHERE other.book_id = f.book_id AND other.path <> f.path
+        )
+        """,
+        [path],
+    ).fetchone()
+    return match[0] if match else None
+
+
+def save_book(db: "Database", book_data: dict, *, book_id: int | None = None) -> SavedBook:
+    """Insert or update one book and the file it was read from.
+
+    Files with the same ``book_data["fingerprint"]`` are one book. A file whose
+    contents are new updates the book at its path if that is the book's only
+    file, and otherwise becomes a new book. The author is looked up or created
+    by name.
 
     The path is resolved to an absolute path before it is stored or looked
     up, so a caller passing a relative path cannot create a second record for
@@ -844,29 +904,38 @@ def save_book(db: "Database", book_data: dict) -> SavedBook:
 
     Args:
         db: The database connection.
-        book_data: Book metadata. ``path`` is required and must be non-empty;
-            everything else defaults to empty. ``author`` is the text that is
-            searched and shown. ``authors`` lists the ``(name, role)`` pairs
-            behind it, and defaults to ``author`` alone.
+        book_data: Book metadata and file facts. ``path`` is required and must
+            be non-empty; everything else defaults to empty. ``author`` is the
+            text that is searched and shown. ``authors`` lists the ``(name,
+            role)`` pairs behind it, and defaults to ``author`` alone.
+        book_id: Store in this book instead of looking for the one to use.
 
     Returns:
-        A :class:`SavedBook` with the row id and whether it was newly created.
+        A :class:`SavedBook` with the row id and whether the book is new.
 
     Raises:
         ValueError: if ``book_data`` carries no non-empty ``path``.
     """
+    from ebdx.utils.file_stats import FileStats
+
     raw_path = book_data.get("path")
     path = "" if raw_path is None else str(raw_path)
     if not path.strip():
         raise ValueError("save_book requires a non-empty 'path'")
     path = str(Path(path).resolve())
+    facts = FileStats(
+        book_data.get("file_size"),
+        book_data.get("file_mtime"),
+        book_data.get("content_hash"),
+        book_data.get("fingerprint"),
+    )
 
     author = book_data.get("author", "")
     authors = book_data.get("authors")
     if authors is None:
         authors = [(author, "")] if author else []
 
-    # One transaction, so a book is never stored without its authors.
+    # One transaction, so a book is never stored without its authors or file.
     with db.atomic():
         # lookup() is get-or-create, so an unknown name is inserted and its id
         # returned in one call. A book without an author refers to the empty name.
@@ -874,7 +943,6 @@ def save_book(db: "Database", book_data: dict) -> SavedBook:
         author_id = links[0][0] if links else db["authors"].lookup({"name": ""})
 
         fields = {
-            "path": path,
             "title": book_data.get("title", ""),
             "author": author,
             "author_id": author_id,
@@ -887,44 +955,71 @@ def save_book(db: "Database", book_data: dict) -> SavedBook:
             "tags": book_data.get("tags", ""),
             "description": book_data.get("description", ""),
         }
-        # Keep future extracted columns flowing through the same path-keyed write
-        # logic once a schema migration adds them to the store.
+        # Keep future extracted columns flowing through the same write logic
+        # once a schema migration adds them to the store.
         for column in _BOOKS_COLUMNS:
             if column not in fields and column != "id" and column in book_data:
                 fields[column] = book_data[column]
 
         books = db["books"]
-        existing_id = next((row["id"] for row in books.rows_where("path = ?", [path])), None)
-
-        if existing_id is None:
+        if book_id is None:
+            book_id = _find_book(db, path, facts.fingerprint)
+        if book_id is None:
+            known = db.execute("SELECT 1 FROM book_files WHERE path = ?", [path]).fetchone()
             books.insert(fields)
-            result = SavedBook(id=books.last_pk, created=True)
+            result = SavedBook(id=books.last_pk, created=known is None)
         else:
-            books.update(existing_id, fields)
-            result = SavedBook(id=existing_id, created=False)
+            books.update(book_id, fields)
+            result = SavedBook(id=book_id, created=False)
 
         db.execute("DELETE FROM book_authors WHERE book_id = ?", [result.id])
         db.conn.executemany(
             "INSERT INTO book_authors (book_id, position, author_id, role) VALUES (?, ?, ?, ?)",
             [(result.id, position, *link) for position, link in enumerate(links)],
         )
+        save_file(db, path, result.id, facts)
 
     logger.debug(f"{'Inserted' if result.created else 'Updated'} book '{fields['title']}' ({path})")
     return result
 
 
-def refresh_file_facts(db: "Database", path: str, facts: "FileStats") -> None:
-    """Record new facts about a stored book's file, and nothing else.
+def save_file(
+    db: "Database", path: str, book_id: int, facts: "FileStats", *, replacing: Iterable[str] = ()
+) -> None:
+    """Record that a file holds a stored book, and the facts about that file.
 
-    For a file whose contents are unchanged. ``indexed_at`` is left alone
-    because it dates the metadata, which has not been read again.
+    The book itself is left alone, ``indexed_at`` included, because that dates
+    the metadata, which has not been read again. ``replacing`` lists the paths
+    that the file is known to have moved from.
     """
     with db.atomic():
-        db.execute(
-            "UPDATE books SET file_size = ?, file_mtime = ?, content_hash = ?, fingerprint = ? "
-            "WHERE path = ?",
-            [*facts, path],
+        # Another process may have removed the book since it was matched.
+        added = db.execute(
+            """
+            INSERT INTO book_files
+                (path, book_id, file_size, file_mtime, content_hash, fingerprint)
+            SELECT ?, id, ?, ?, ?, ? FROM books WHERE id = ?
+            ON CONFLICT (path) DO UPDATE SET
+                book_id = excluded.book_id, file_size = excluded.file_size,
+                file_mtime = excluded.file_mtime, content_hash = excluded.content_hash,
+                fingerprint = excluded.fingerprint
+            """,
+            [path, *facts, book_id],
         )
+        if added.rowcount != 1:
+            raise LookupError(f"book {book_id} is no longer stored")
+        for gone in replacing:
+            db.execute("DELETE FROM book_files WHERE path = ? AND book_id = ?", [gone, book_id])
+
+
+def remove_books_without_files(db: "Database") -> int:
+    """Delete books that no file holds any longer, and return how many."""
+    unused = "SELECT id FROM books WHERE id NOT IN (SELECT book_id FROM book_files)"
+    if db.execute(f"{unused} LIMIT 1").fetchone() is None:
+        return 0  # without taking a write lock
+    with db.atomic():
+        db.execute(f"DELETE FROM book_authors WHERE book_id IN ({unused})")
+        return db.execute(f"DELETE FROM books WHERE id IN ({unused})").rowcount
 
 
 def search_books(
@@ -939,7 +1034,8 @@ def search_books(
         fts: Read ``query`` as an FTS5 expression rather than as literal text.
 
     Returns:
-        List of book dictionaries matching the query.
+        List of book dictionaries matching the query. Each book appears once,
+        with every file that holds it in ``paths`` and the first in ``path``.
 
     Raises:
         InvalidQueryError: under ``fts`` only, when FTS5 cannot parse ``query``.
@@ -968,10 +1064,11 @@ def search_books(
 
     results = db.execute(
         """
-        SELECT b.id, b.path, b.title, b.author, b.series, b.series_index, b.description
+        SELECT b.id, b.title, b.author, b.series, b.series_index, b.description,
+               (SELECT json_group_array(path) FROM book_files WHERE book_id = b.id)
         FROM books_fts
         JOIN books b ON books_fts.rowid = b.id
-        WHERE books_fts MATCH ?
+        WHERE books_fts MATCH ? AND b.id IN (SELECT book_id FROM book_files)
         ORDER BY rank
         LIMIT ?
         """,
@@ -980,15 +1077,17 @@ def search_books(
 
     books = []
     for row in results:
+        paths = sorted(json.loads(row[6]))
         books.append(
             {
                 "id": row[0],
-                "path": row[1],
-                "title": row[2],
-                "author": row[3],
-                "series": row[4],
-                "series_index": row[5],
-                "description": row[6],
+                "path": paths[0],
+                "title": row[1],
+                "author": row[2],
+                "series": row[3],
+                "series_index": row[4],
+                "description": row[5],
+                "paths": paths,
             }
         )
 
@@ -1002,7 +1101,8 @@ def count_search_books(db: "Database", query: str, *, fts: bool = False) -> int:
         return 0
     return db.execute(
         "SELECT count(*) FROM books_fts "
-        "JOIN books b ON books_fts.rowid = b.id WHERE books_fts MATCH ?",
+        "JOIN books b ON books_fts.rowid = b.id "
+        "WHERE books_fts MATCH ? AND b.id IN (SELECT book_id FROM book_files)",
         (query,),
     ).fetchone()[0]
 
@@ -1132,18 +1232,86 @@ _AUTHORS_AND_DESCRIPTION_MIGRATION = Migration(
     rebuilds_search=True,
 )
 
+
+# Identity by contents migration.
+_BOOK_FILES_VERSION = 5
+_MOVED_TO_BOOK_FILES = {
+    "path": AddedColumn(column_type=str, not_null=True),
+    "file_size": AddedColumn(column_type=int),
+    "file_mtime": AddedColumn(column_type=str),
+    "content_hash": AddedColumn(column_type=str),
+    "fingerprint": AddedColumn(column_type=str),
+}
+
+
+def _apply_book_files_migration(db: "Database") -> None:
+    """Identify books by their contents, and record where their files are.
+
+    Records of identical files become one book, the one whose metadata is
+    newest and then the oldest record. A record without a fingerprint cannot be
+    matched, and stays a book of its own.
+    """
+    # Dropped first, so that its triggers do not run for each deleted book.
+    _drop_fts(db)
+    _ensure_authors_and_description_schema(db)
+    _ensure_book_files_schema(db)
+    db.execute(
+        """
+        INSERT INTO book_files (path, book_id, file_size, file_mtime, content_hash, fingerprint)
+        SELECT path,
+               CASE WHEN fingerprint IS NULL THEN id ELSE first_value(id) OVER (
+                   PARTITION BY fingerprint ORDER BY metadata_version DESC, id
+               ) END,
+               file_size, file_mtime, content_hash, fingerprint
+        FROM books
+        """
+    )
+    for table, column in (("book_authors", "book_id"), ("books", "id")):
+        db.execute(f"DELETE FROM {table} WHERE {column} NOT IN (SELECT book_id FROM book_files)")
+    for index in db["books"].indexes:
+        if index.unique and index.columns == ["path"]:
+            db.execute(f"DROP INDEX {_quote_identifier(index.name)}")
+    for column in _MOVED_TO_BOOK_FILES:
+        db.execute(f"ALTER TABLE books DROP COLUMN {column}")
+
+
+def _ensure_book_files_schema(db: "Database") -> None:
+    """Create the table of the files that hold each book."""
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS book_files (
+            path TEXT PRIMARY KEY,
+            book_id INTEGER NOT NULL REFERENCES books(id),
+            file_size INTEGER,
+            file_mtime TEXT,
+            content_hash TEXT,
+            fingerprint TEXT
+        ) WITHOUT ROWID
+        """
+    )
+    for column in ("book_id", "fingerprint"):
+        db.execute(f"CREATE INDEX IF NOT EXISTS idx_book_files_{column} ON book_files ({column})")
+
+
+_BOOK_FILES_MIGRATION = Migration(
+    target=_BOOK_FILES_VERSION,
+    description="identify books by their contents, merging the records of identical files",
+    apply=_apply_book_files_migration,
+    adds={},
+    ensure_schema=_ensure_book_files_schema,
+    rebuilds_search=True,
+    removes={"books": _MOVED_TO_BOOK_FILES},
+)
+
 _MIGRATIONS = (
     _FILE_STATS_MIGRATION,
     _FINGERPRINT_MIGRATION,
     _AUTHORS_AND_DESCRIPTION_MIGRATION,
+    _BOOK_FILES_MIGRATION,
 )
 _BOOKS_COLUMNS.update(
     {
-        "file_size": int,
-        "file_mtime": str,
-        "content_hash": str,
         "indexed_at": str,
-        "fingerprint": str,
         "author": str,
         "description": str,
         "metadata_version": int,

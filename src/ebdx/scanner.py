@@ -5,9 +5,11 @@ Walks directories to find EPUB files and extracts their metadata
 for indexing into the database.
 """
 
+import itertools
+import sqlite3
 import time
 from collections import deque
-from collections.abc import Callable, Container, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
@@ -18,6 +20,7 @@ import sqlite_utils
 from loguru import logger
 from rich.console import Console
 
+from ebdx.matching import KnownBooks, Match, can_compare, same_contents
 from ebdx.progress import file_progress, short_name, walk_progress
 from ebdx.utils.file_stats import FileStats, get_file_stats, get_size_and_mtime
 
@@ -68,75 +71,6 @@ def _find_epub_files(root: Path, *, show_progress: bool) -> list[Path]:
         return sorted(walked)
 
 
-def _saved_file_facts(db: sqlite_utils.Database) -> dict[str, FileStats]:
-    """Return the stored file facts keyed by the canonical book path.
-
-    A dry run reads a database that a real run would migrate first, so columns
-    may be missing. A missing fact is an unknown one.
-    """
-    columns = db["books"].columns_dict
-    if not {"file_size", "file_mtime", "content_hash"} <= set(columns):
-        return {}
-    fingerprint = "fingerprint" if "fingerprint" in columns else "NULL"
-    return {
-        path: FileStats(*facts)
-        for path, *facts in db.execute(
-            f"SELECT path, file_size, file_mtime, content_hash, {fingerprint} FROM books"
-        )
-    }
-
-
-def _outdated_paths(db: sqlite_utils.Database) -> set[str]:
-    """Return the paths of books whose metadata an older version extracted.
-
-    A database that a real run would migrate first has no record of the
-    version, and holds only older metadata.
-    """
-    from ebdx.extractor import METADATA_VERSION
-
-    columns = db["books"].columns_dict
-    if "path" not in columns:
-        return set()  # not a layout with books that can be matched to files
-    if "metadata_version" not in columns:
-        return {path for (path,) in db.execute("SELECT path FROM books")}
-    return {
-        path
-        for (path,) in db.execute(
-            "SELECT path FROM books WHERE metadata_version < ?", [METADATA_VERSION]
-        )
-    }
-
-
-def _facts_match(saved: FileStats | None, current: FileStats) -> bool:
-    """Whether a file's record already holds exactly these facts.
-
-    A partial read is deliberately never trusted as a change detector. It is
-    still stored after a successful extraction so a later scan can retry it.
-    """
-    return _can_compare(saved) and saved == current
-
-
-def _can_compare(facts: FileStats | None) -> bool:
-    """Whether enough is known about a file to tell if it has changed."""
-    return (
-        facts is not None
-        and facts.size is not None
-        and facts.mtime is not None
-        and (facts.fingerprint is not None or facts.content_hash is not None)
-    )
-
-
-def _same_contents(saved: FileStats, current: FileStats) -> bool:
-    """Whether a file still holds what was recorded, by the best shared evidence.
-
-    The content hash decides when both sides have one, because it sees damage
-    that the fingerprint cannot.
-    """
-    if saved.content_hash is not None and current.content_hash is not None:
-        return saved.content_hash == current.content_hash
-    return saved.fingerprint is not None and saved.fingerprint == current.fingerprint
-
-
 def _index_timestamp() -> str:
     """Return an explicit UTC timestamp for a successful indexing write."""
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -146,8 +80,10 @@ class _Reading(NamedTuple):
     """What reading one file found, before anything is stored or counted.
 
     ``problem`` says why the file cannot be indexed. Without one, ``metadata``
-    is ``None`` when the stored metadata is already current, and ``facts``
-    may still differ from the stored ones if the file was only touched.
+    is ``None`` when the book it holds appeared to be stored and current, and
+    ``facts`` may still differ from the stored ones. ``verified`` is false if a
+    full run could not read every byte. ``gone`` lists the other recorded paths
+    of its book at which there is no longer a file.
     """
 
     path: Path
@@ -155,21 +91,11 @@ class _Reading(NamedTuple):
     facts: FileStats
     metadata: dict | None = None
     problem: str | None = None
+    verified: bool = True
+    gone: tuple[str, ...] = ()
 
 
-def _is_current(
-    reading: _Reading, saved_facts: dict[str, FileStats], stored: Container[str]
-) -> bool:
-    """Whether a file's record needs no writing.
-
-    Metadata is read only when a file could not be shown to be unchanged, so it
-    has to be stored even if the facts happen to match: they also match when a
-    full run fails to hash a file that never had a hash. The exception is a path
-    this run has already ``stored``, reached again through a symlink.
-    """
-    if reading.metadata is not None and reading.resolved not in stored:
-        return False
-    return _facts_match(saved_facts.get(reading.resolved), reading.facts)
+_UNKNOWN_FACTS = FileStats(None, None, None)
 
 
 def _file_version(path: Path) -> tuple[int, int, int] | None:
@@ -181,15 +107,12 @@ def _file_version(path: Path) -> tuple[int, int, int] | None:
     return found.st_size, found.st_mtime_ns, found.st_ino
 
 
-def _read_file(
-    path: Path, saved_facts: dict[str, FileStats], outdated: Container[str], *, full: bool
-) -> _Reading:
-    """Read one file's facts and, unless its record is current, its metadata.
+def _read_file(path: Path, known: KnownBooks, *, full: bool) -> _Reading:
+    """Read one file's facts and, unless its book is stored and current, its metadata.
 
     A file whose size and modification time match its record is taken as
     unchanged without being opened, unless ``full`` asks for its contents to
-    be checked too. The metadata of a path in ``outdated`` is read again
-    whatever its facts say.
+    be checked too, or its book's metadata is out of date.
 
     Runs on worker threads, so it must not touch the database, and it reports
     a file it cannot read rather than raising.
@@ -197,13 +120,14 @@ def _read_file(
     from ebdx.extractor import extract_metadata
 
     resolved = str(path)
-    facts = FileStats(None, None, None)
+    facts = _UNKNOWN_FACTS
+    verified = True
     try:
         resolved = str(path.resolve())
-        saved = saved_facts.get(resolved)
-        if not _can_compare(saved):
+        saved = known.facts.get(resolved)
+        if not can_compare(saved):
             saved = None
-        refresh = resolved in outdated
+        refresh = known.is_outdated(resolved)
         if saved is not None and not full and not refresh and get_size_and_mtime(path) == saved[:2]:
             return _Reading(path, resolved, saved)
 
@@ -211,7 +135,7 @@ def _read_file(
         facts = get_file_stats(path, hash_contents=full)
         # A full run that could not read every byte has verified nothing.
         verified = not full or facts.content_hash is not None
-        unchanged = saved is not None and verified and _same_contents(saved, facts)
+        unchanged = saved is not None and verified and same_contents(saved, facts)
         # A refresh reads a file that nothing says has changed: its size and
         # date match, and so does its fingerprint if one was ever saved.
         undisturbed = (
@@ -224,7 +148,7 @@ def _read_file(
             # Keep the last verified hash, for a later full run to check.
             facts = facts._replace(content_hash=saved.content_hash)
 
-        extract = refresh or not unchanged
+        extract = known.match(resolved, facts, verified=verified).needs_metadata
         metadata = extract_metadata(path) if extract else None
         if metadata is None and extract:
             problem = f"No metadata found for {path}"
@@ -233,11 +157,65 @@ def _read_file(
             # partway through would otherwise save one version's metadata with
             # another's facts, allowing a later scan to incorrectly skip it.
             problem = f"File changed while reading {path}; deferring indexing"
+            facts = _UNKNOWN_FACTS
         else:
-            return _Reading(path, resolved, facts, metadata)
+            return _Reading(path, resolved, facts, metadata, verified=verified)
     except Exception as e:
         problem = f"Error reading {path}: {e}"
-    return _Reading(path, resolved, facts, problem=problem)
+    return _Reading(path, resolved, facts, problem=problem, verified=verified)
+
+
+def _match(reading: _Reading, known: KnownBooks) -> Match:
+    return known.match(reading.resolved, reading.facts, verified=reading.verified)
+
+
+def _settle(
+    reading: _Reading, known: KnownBooks, read: Callable[[Path], _Reading]
+) -> tuple[_Reading, Match]:
+    """Match a file against the books stored by now, reading it again if need be.
+
+    The file may have been read before its book was stored or replaced, so its
+    metadata may be missing although it is now needed.
+    """
+    match = _match(reading, known)
+    if match.needs_metadata and reading.metadata is None and reading.problem is None:
+        reading = read(reading.path)._replace(gone=reading.gone)
+        match = _match(reading, known)
+    return reading, match
+
+
+def _find_gone(reading: _Reading, known: KnownBooks) -> _Reading:
+    """Note which of a book's other files no longer exist, if this one is new to it.
+
+    Only a definite absence counts. A file that cannot be examined, on a disk
+    with errors for example, may still be there.
+    """
+    gone = []
+    for other in known.other_paths(reading.resolved, _match(reading, known)):
+        try:
+            Path(other).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            gone.append(other)
+        except OSError as e:
+            logger.info(f"Cannot tell whether {other} still exists: {e}")
+    return reading._replace(gone=tuple(gone)) if gone else reading
+
+
+def _replace_gone(
+    reading: _Reading, match: Match, known: KnownBooks
+) -> tuple[FileStats, tuple[str, ...]]:
+    """Return the facts to save for a file, and the paths it replaces.
+
+    A file that moved keeps the hash saved at its old path, for a later full
+    run to check. With several old paths there is no telling which one it was.
+    """
+    replacing = tuple(p for p in known.other_paths(reading.resolved, match) if p in reading.gone)
+    facts = reading.facts
+    if len(replacing) == 1 and facts.content_hash is None:
+        old = known.facts[replacing[0]]
+        if old.fingerprint == facts.fingerprint:
+            facts = facts._replace(content_hash=old.content_hash)
+    return facts, replacing
 
 
 def _read_files(
@@ -267,39 +245,38 @@ def _read_files(
         executor.shutdown(cancel_futures=True)
 
 
+class _UnreadableError(Exception):
+    """A file could not be read again when it turned out to be needed."""
+
+
 class _BookWriter:
-    """Stores books in batches, keeping the run's counts and saved facts current.
+    """Stores books in batches, keeping the run's counts and known books current.
 
     Books are held in memory and written in one short transaction, rather than
     in a transaction left open while files are read, so the database is not
-    locked against other writers for the length of a scan. Nothing is counted,
-    or trusted as saved, until its batch has committed.
+    locked against other writers for the length of a scan. Nothing is counted
+    until its batch has committed.
     """
 
     def __init__(
         self,
         db: sqlite_utils.Database,
         stats: dict,
-        saved_facts: dict[str, FileStats],
-        outdated: set[str],
+        known: KnownBooks,
+        read: Callable[[Path], _Reading],
     ) -> None:
         self._db = db
         self._stats = stats
-        self._saved_facts = saved_facts
-        self._outdated = outdated
-        self._pending: dict[str, _Reading] = {}
+        self._known = known
+        self._read = read
+        self._pending: list[_Reading] = []
         self._oldest = 0.0
-        self.stored: set[str] = set()
-
-    def is_pending(self, resolved: str) -> bool:
-        """Whether a book at this path is waiting to be stored."""
-        return resolved in self._pending
 
     def add(self, book: _Reading) -> None:
         """Queue one book for the next batch."""
         if not self._pending:
             self._oldest = time.monotonic()
-        self._pending[book.resolved] = book
+        self._pending.append(book)
 
     def flush_if_due(self) -> None:
         """Write the batch if it is full or has been held for long enough."""
@@ -310,7 +287,7 @@ class _BookWriter:
 
     def flush(self) -> None:
         """Write every queued book, even if interrupted partway through."""
-        batch, self._pending = self._pending, {}
+        batch, self._pending = self._pending, []
         if not batch:
             return
         try:
@@ -318,70 +295,83 @@ class _BookWriter:
         except BaseException:
             # Only an interrupt gets here, and it rolled the batch back. These
             # books have been read, so store them before letting it continue.
+            self._known.rollback()
             self._write(batch)
             raise
 
-    def _write(self, batch: dict[str, _Reading]) -> None:
-        """Store one batch, isolating each book's failure from the rest."""
-        from ebdx.db import refresh_file_facts, save_book
+    def _store(self, reading: _Reading) -> str:
+        """Write one file, with its book if needed, and return the count it belongs to."""
+        from ebdx.db import save_book, save_file
         from ebdx.extractor import METADATA_VERSION
 
-        def store(resolved: str, book: _Reading) -> str:
-            """Write one book and return the count it belongs to."""
-            if book.metadata is None:
-                refresh_file_facts(self._db, resolved, book.facts)
-                return "skipped"
-            saved = save_book(
-                self._db,
-                {
-                    **book.metadata,
-                    "path": resolved,
-                    "file_size": book.facts.size,
-                    "file_mtime": book.facts.mtime,
-                    "content_hash": book.facts.content_hash,
-                    "fingerprint": book.facts.fingerprint,
-                    "indexed_at": _index_timestamp(),
-                    "metadata_version": METADATA_VERSION,
-                },
-            )
-            return "indexed" if saved.created else "updated"
+        reading, match = _settle(reading, self._known, self._read)
+        if reading.problem is not None:
+            raise _UnreadableError(reading.problem)
+        facts, replacing = _replace_gone(reading, match, self._known)
 
-        outcomes: dict[str, str] = {}
-        failed: dict[str, Exception] = {}
+        book_id = match.book_id
+        with self._db.atomic():
+            if match.needs_metadata:
+                book_id = save_book(
+                    self._db,
+                    {
+                        **(reading.metadata or {}),
+                        "path": reading.resolved,
+                        "file_size": facts.size,
+                        "file_mtime": facts.mtime,
+                        "content_hash": facts.content_hash,
+                        "fingerprint": facts.fingerprint,
+                        "indexed_at": _index_timestamp(),
+                        "metadata_version": METADATA_VERSION,
+                    },
+                    book_id=match.book_id,
+                ).id
+            assert book_id is not None  # only a book that needs metadata has none yet
+            if replacing or not match.needs_metadata:
+                save_file(self._db, reading.resolved, book_id, facts, replacing=replacing)
+        self._known.record(
+            reading.resolved, book_id, facts, replacing=replacing, metadata=match.needs_metadata
+        )
+        return match.outcome
+
+    def _write(self, batch: list[_Reading]) -> None:
+        """Store one batch, isolating each book's failure from the rest."""
+        outcomes: list[str] = []
+        failed: list[tuple[_Reading, Exception]] = []
         try:
             with self._db.atomic():
-                for resolved, book in batch.items():
+                for book in batch:
                     try:
-                        # Nested, so this is a savepoint: one book's failure
+                        # Stored in a savepoint, so that one book's failure
                         # undoes that book alone.
-                        with self._db.atomic():
-                            outcome = store(resolved, book)
-                        outcomes[resolved] = outcome
+                        outcomes.append(self._store(book))
                     except Exception as e:
                         if not self._db.conn.in_transaction:
                             # Some errors, a full disk among them, make SQLite
                             # roll back everything. Carrying on would store the
                             # rest outside the batch and miscount what was lost.
                             raise
-                        failed[resolved] = e
+                        failed.append((book, e))
         except Exception as e:
             # The batch did not commit, so none of it was stored.
-            failed = {resolved: failed.get(resolved, e) for resolved in batch}
-            outcomes = {}
+            self._known.rollback()
+            reasons = {id(book): reason for book, reason in failed}
+            failed = [(book, reasons.get(id(book), e)) for book in batch]
+            outcomes = []
+        else:
+            self._known.commit()
 
-        # A write that fails is an error rather than a warning: the database or
-        # the disk is the problem, not the book, and --quiet promises to show
-        # errors.
-        for resolved, error in failed.items():
-            logger.error(f"Failed to store {batch[resolved].path}: {error}")
+        for book, error in failed:
+            if isinstance(error, _UnreadableError):
+                logger.warning(str(error))
+            else:
+                # An error rather than a warning: the database or the disk is
+                # the problem, not the book, and --quiet promises to show
+                # errors.
+                logger.error(f"Failed to store {book.path}: {error}")
             self._stats["failed"] += 1
-        for resolved, outcome in outcomes.items():
+        for outcome in outcomes:
             self._stats[outcome] += 1
-            # A second path resolving to this file (for example, a symlink)
-            # sees the facts just written and can skip extraction too.
-            self._saved_facts[resolved] = batch[resolved].facts
-            self._outdated.discard(resolved)
-            self.stored.add(resolved)
 
 
 def scan_and_index(
@@ -420,7 +410,8 @@ def scan_and_index(
 
     Returns:
         A dictionary with per-run counts: ``total`` files found, ``indexed``
-        newly added, ``updated`` already present and refreshed, ``skipped``
+        neither whose path nor whose contents were known, ``updated`` changed,
+        moved, or another copy of a known book, ``skipped``
         whose contents are unchanged since they were saved, and ``failed``
         not indexed because they could not be read, changed while being read,
         or could not be stored.
@@ -434,46 +425,85 @@ def scan_and_index(
 
     stats = {"total": len(epub_files), "indexed": 0, "updated": 0, "skipped": 0, "failed": 0}
 
-    if not epub_files:
-        return stats
+    if epub_files:
+        known = KnownBooks.load(db)
 
-    saved_facts = _saved_file_facts(db)
-    outdated = _outdated_paths(db)
+        def read(path: Path) -> _Reading:
+            return _read_file(path, known, full=full)
 
-    writer = _BookWriter(db, stats, saved_facts, outdated)
-    readings = _read_files(
-        epub_files, lambda path: _read_file(path, saved_facts, outdated, full=full), jobs
-    )
-    with (
-        closing(readings),
-        file_progress(epub_files, "Extracting metadata", enabled=show_progress) as tracked,
-    ):
-        try:
-            for _, reading in zip(tracked, readings, strict=True):
-                if writer.is_pending(reading.resolved):
-                    # Another path to a book still in the batch. Store it now,
-                    # so this one is compared with what was really saved.
-                    writer.flush()
+        writer = _BookWriter(db, stats, known, read)
+        readings = _read_files(epub_files, read, jobs)
+        with (
+            closing(readings),
+            file_progress(epub_files, "Extracting metadata", enabled=show_progress) as tracked,
+        ):
+            try:
+                for _, reading in zip(tracked, readings, strict=True):
+                    if reading.problem is not None and reading.facts.fingerprint is not None:
+                        # It may be a copy of a book still in the batch, which
+                        # would make its unreadable metadata unnecessary.
+                        writer.flush()
+                    reading = _retry_if_known(reading, known, read)
 
-                if reading.problem is not None:
-                    # A file this run could not read is a warning -- expected in
-                    # a messy library, and --quiet is meant to hide it.
-                    logger.warning(reading.problem)
-                    stats["failed"] += 1
-                elif _is_current(reading, saved_facts, writer.stored):
-                    stats["skipped"] += 1
-                else:
-                    writer.add(reading)
+                    if reading.problem is not None:
+                        # A file this run could not read is a warning -- expected
+                        # in a messy library, and --quiet is meant to hide it.
+                        logger.warning(reading.problem)
+                        stats["failed"] += 1
+                    elif _is_current(reading, known):
+                        stats["skipped"] += 1
+                    else:
+                        writer.add(_find_gone(reading, known))
 
-                # After every file, not only a stored one: a long run of skipped
-                # or failed files must not hold a batch back.
-                writer.flush_if_due()
-        finally:
-            # Also on the way out of an interrupted run, so that the books it
-            # had already read are kept.
-            writer.flush()
+                    # After every file, not only a stored one: a long run of
+                    # skipped or failed files must not hold a batch back.
+                    writer.flush_if_due()
+            finally:
+                # Also on the way out of an interrupted run, so that the books
+                # it had already read are kept.
+                writer.flush()
 
+    _remove_unused_books(db)
     return stats
+
+
+def _retry_if_known(
+    reading: _Reading, known: KnownBooks, read: Callable[[Path], _Reading]
+) -> _Reading:
+    """Read a file again if it failed for want of metadata that is not needed.
+
+    A reader thread may have reached a damaged copy before the good one was
+    stored. The result must not depend on which came first.
+    """
+    if reading.problem is not None and not _match(reading, known).needs_metadata:
+        return read(reading.path)
+    return reading
+
+
+def _is_current(reading: _Reading, known: KnownBooks) -> bool:
+    """Whether nothing has to be written for a file."""
+    return (
+        _match(reading, known).outcome == "skipped"
+        and known.facts.get(reading.resolved) == reading.facts
+    )
+
+
+def _remove_unused_books(db: sqlite_utils.Database) -> None:
+    """Remove the books that this run left without any file.
+
+    Done last, because a file read late in the run may turn out to hold a book
+    whose recorded path has been overwritten. A failure is left for the next
+    run to put right; searches do not return such books meanwhile.
+    """
+    from ebdx.db import remove_books_without_files
+
+    try:
+        removed = remove_books_without_files(db)
+    except sqlite3.Error as e:
+        logger.warning(f"Could not remove books that no longer have a file: {e}")
+    else:
+        if removed:
+            logger.info(f"Removed {removed} book(s) that no longer have a file")
 
 
 def plan_index(
@@ -491,9 +521,9 @@ def plan_index(
     directly comparable. ``db`` is ``None`` when no database exists yet, in
     which case every readable EPUB is a would-be insert.
 
-    Metadata is extracted only for files whose complete stored facts do not
-    match the current file, or whose metadata an older version extracted. That
-    keeps the predicted counts aligned with the real incremental run while
+    Metadata is extracted only for files whose contents are not those of a
+    stored book, or whose metadata an older version extracted. That keeps
+    the predicted counts aligned with the real incremental run while
     still reporting files that would fail during extraction. It gets the same
     progress display -- see :func:`scan_and_index` for what ``show_progress``
     means.
@@ -526,36 +556,36 @@ def plan_index(
     if not epub_files:
         return stats
 
-    known_paths: set[str] = set()
-    stored: set[str] = set()
-    saved_facts: dict[str, FileStats] = {}
-    outdated: set[str] = set()
-    if mode == "compare" and db is not None:
-        known_paths = {row[0] for row in db.execute("SELECT path FROM books")}
-        saved_facts = _saved_file_facts(db)
-        outdated = _outdated_paths(db)
+    known = KnownBooks.load(db) if mode == "compare" and db is not None else KnownBooks()
+    new_ids = itertools.count(-1, -1)  # never those of stored books
 
-    readings = _read_files(
-        epub_files, lambda path: _read_file(path, saved_facts, outdated, full=full), jobs
-    )
+    def read(path: Path) -> _Reading:
+        return _read_file(path, known, full=full)
+
+    readings = _read_files(epub_files, read, jobs)
     with (
         closing(readings),
         file_progress(epub_files, "Extracting metadata", enabled=show_progress) as tracked,
     ):
         for _, reading in zip(tracked, readings, strict=True):
+            reading, match = _settle(_retry_if_known(reading, known, read), known, read)
             if reading.problem is not None:
                 logger.warning(reading.problem)
                 stats["failed"] += 1
-            elif reading.metadata is None or _is_current(reading, saved_facts, stored):
-                stats["skipped"] += 1
-            else:
-                stats["updated" if reading.resolved in known_paths else "indexed"] += 1
-                # Known, and current, from here on: a real run has stored this
-                # path by now, so a later file resolving to it -- a symlink
-                # beside its target, say -- is not a second insert.
-                known_paths.add(reading.resolved)
-                stored.add(reading.resolved)
-                saved_facts[reading.resolved] = reading.facts
-                outdated.discard(reading.resolved)
+                continue
+
+            stats[match.outcome] += 1
+            if not _is_current(reading, known):
+                # Known from here on, as a real run has stored it by now, so a
+                # later copy of the same book is not a second insert.
+                facts, replacing = _replace_gone(_find_gone(reading, known), match, known)
+                known.record(
+                    reading.resolved,
+                    next(new_ids) if match.book_id is None else match.book_id,
+                    facts,
+                    replacing=replacing,
+                    metadata=match.needs_metadata,
+                )
+                known.commit()
 
     return stats

@@ -121,17 +121,52 @@ def make_corrupt_epub(tmp_path: Path) -> CorruptFactory:
     return factory
 
 
+def stored_files(db) -> list[dict]:
+    """Every stored file with the book it holds, one row for each, in path order."""
+    return [
+        {**db["books"].get(file["book_id"]), **file}
+        for file in db["book_files"].rows_where(order_by="path")
+    ]
+
+
 def downgrade_database(db, version: int) -> None:
-    """Return a database to the layout of schema version 2 or 3, then close it."""
+    """Return a database to the layout of schema version 2, 3, or 4, then close it.
+
+    Those layouts have one record for each file, so a book with several files
+    becomes several records.
+    """
     from ebdx.db import _drop_fts
 
     _drop_fts(db)
-    db.execute("DROP TABLE book_authors")
-    added = ["author", "description", "metadata_version"]
+    facts = ("file_size", "file_mtime", "content_hash", "fingerprint")
+    db.execute("ALTER TABLE books ADD COLUMN path TEXT NOT NULL DEFAULT ''")
+    for column in facts:
+        kind = "INTEGER" if column == "file_size" else "TEXT"
+        db.execute(f"ALTER TABLE books ADD COLUMN {column} {kind}")
+    seen = set()
+    for file in list(db["book_files"].rows_where(order_by="path")):
+        book_id = file.pop("book_id")
+        if book_id in seen:
+            copy = {**db["books"].get(book_id), **file}
+            del copy["id"]
+            new_id = db["books"].insert(copy).last_pk
+            db.execute(
+                "INSERT INTO book_authors SELECT ?, position, author_id, role "
+                "FROM book_authors WHERE book_id = ?",
+                [new_id, book_id],
+            )
+        else:
+            db["books"].update(book_id, file)
+            seen.add(book_id)
+    db["books"].create_index(["path"], unique=True)
+    db.execute("DROP TABLE book_files")
+
+    if version < 4:
+        db.execute("DROP TABLE book_authors")
+        for column in ("author", "description", "metadata_version"):
+            db.execute(f"ALTER TABLE books DROP COLUMN {column}")
     if version < 3:
-        added.append("fingerprint")
-    for column in added:
-        db.execute(f"ALTER TABLE books DROP COLUMN {column}")
+        db.execute("ALTER TABLE books DROP COLUMN fingerprint")
     db.execute(f"PRAGMA user_version = {version}")
     db.conn.close()
 
