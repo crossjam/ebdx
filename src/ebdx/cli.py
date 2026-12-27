@@ -35,7 +35,16 @@ class ResultConsole(Console):
 
 
 console = ResultConsole()
-SEARCH_FIELDS = ("id", "title", "author", "series", "series_index", "path", "description")
+SEARCH_FIELDS = (
+    "id",
+    "title",
+    "author",
+    "series",
+    "series_index",
+    "path",
+    "description",
+    "paths",
+)
 DISCOVERY_FIELDS = ("filename", "parent", "path")
 SCHEMA_FIELDS = ("name", "type", "sql")
 # A new database is created only under one of these names.
@@ -706,12 +715,13 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
 
     for row in results:
         series_index = row.get("series_index")
+        others = len(row["paths"]) - 1
         table.add_row(
             row["title"],
             row["author"],
             row.get("series") or "",
             "" if series_index is None else str(series_index),
-            row.get("path") or "",
+            row["path"] + (f" (+{others} more)" if others else ""),
         )
 
     console.print(table)

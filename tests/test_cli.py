@@ -1580,7 +1580,7 @@ def test_search_finds_co_authors_and_descriptions(runner, tmp_path, make_epub, m
             assert "journeyman" not in result.output
             continue
         (record,) = _parse_records(result, fmt)
-        assert list(record)[-1] == "description"
+        assert list(record)[-2:] == ["description", "paths"]
         assert record["author"] == "Andy Hunt, Dave Thomas"
         assert record["description"] == "From journeyman to master."
 
