@@ -84,7 +84,11 @@ _FTS_TRIGGERS = ("books_ai", "books_ad", "books_au")
 # table is created from this list, and the query validator below builds its
 # scratch table from the same list so column filters resolve identically.
 # These are plain identifiers written here, never caller input.
-_FTS_COLUMNS = ("title", "author", "series", "tags", "description")
+_FTS_COLUMNS = ("title", "author", "series", "tags", "description", "publisher")
+
+# Searched only by an expression that names them. Words such as "press" would
+# otherwise match every book of some publishers.
+_NAMED_ONLY_COLUMNS = ("publisher",)
 
 # The authors table as this build writes it. `name` is read by the FTS triggers
 # and written by save_book's author lookup.
@@ -134,31 +138,60 @@ def _validate_migration_columns() -> None:
                     )
 
 
-def _validate_fts_query(query: str) -> None:
-    """Raise :class:`InvalidQueryError` if FTS5 cannot parse ``query``.
+def _parse_error(query: str, columns: Iterable[str]) -> str | None:
+    """Return why FTS5 cannot parse ``query`` for these columns, or None if it can.
 
-    The query is parsed against a scratch in-memory FTS5 table carrying the
-    same columns as ``books_fts``. That table is built here and is known
-    good, so any error it raises is the query's fault -- there is no locked
-    file, corrupt index, or schema drift in play to confuse the verdict.
-
-    Deciding it this way, rather than by inspecting SQLite's error strings
-    after the real query fails, is what keeps the two cases apart: SQLite
-    reports a bad query and a broken database through the same exception
-    type and overlapping messages (``no such column: badcol`` for a mistyped
-    column filter, ``no such column: books_fts`` for a corrupted index), so
-    no amount of message matching can reliably tell them apart. With the
-    query proven parseable here, every error from the real query is
-    unambiguously a database fault and is left to propagate.
+    The query is parsed against a scratch in-memory FTS5 table. That table is
+    built here and is known good, so any error it raises is the query's fault
+    -- there is no locked file, corrupt index, or schema drift in play to
+    confuse the verdict.
     """
     probe = sqlite3.connect(":memory:")
     try:
-        probe.execute(f"CREATE VIRTUAL TABLE probe USING fts5({', '.join(_FTS_COLUMNS)})")
+        probe.execute(f"CREATE VIRTUAL TABLE probe USING fts5({', '.join(columns)})")
         probe.execute("SELECT rowid FROM probe WHERE probe MATCH ?", (query,)).fetchall()
     except sqlite3.OperationalError as e:
-        raise InvalidQueryError(str(e)) from e
+        return str(e)
     finally:
         probe.close()
+    return None
+
+
+def _validate_fts_query(query: str) -> None:
+    """Raise :class:`InvalidQueryError` if FTS5 cannot parse ``query``.
+
+    Deciding it on a scratch table, rather than by inspecting SQLite's error
+    strings after the real query fails, is what keeps a bad query apart from a
+    broken database: SQLite reports both through the same exception type and
+    overlapping messages (``no such column: badcol`` for a mistyped column
+    filter, ``no such column: books_fts`` for a corrupted index), so no amount
+    of message matching can reliably tell them apart. With the query proven
+    parseable here, every error from the real query is unambiguously a
+    database fault and is left to propagate.
+    """
+    error = _parse_error(query, _FTS_COLUMNS)
+    if error is not None:
+        raise InvalidQueryError(error)
+
+
+def _limit_columns(db: "Database", query: str, *, fts: bool) -> str:
+    """Keep a resolved query from matching columns that it does not name.
+
+    A column filter around the whole query does that, and leaves any filters
+    inside it in force. It would also stop an expression that does name such a
+    column from matching anything, so that is run as written. FTS5 itself
+    tells which it is: without those columns, it cannot parse the expression.
+    """
+
+    def unnamed(columns: Iterable[str]) -> list[str]:
+        return [column for column in columns if column not in _NAMED_ONLY_COLUMNS]
+
+    if fts and _parse_error(query, unnamed(_FTS_COLUMNS)) is not None:
+        return query
+    # A dry run may search an index from before some columns were added. If
+    # there is no index, the search itself reports that.
+    columns = unnamed(db["books_fts"].columns_dict or _FTS_COLUMNS)
+    return f"{{{' '.join(columns)}}} : ({query})"
 
 
 def _as_term_query(query: str) -> str:
@@ -1085,6 +1118,7 @@ def search_books(
     # the error that would otherwise surface from reading as a database fault.
     if not query:
         return []
+    query = _limit_columns(db, query, fts=fts)
 
     # A dry run may search a database from before files could be marked.
     marked = "missing_since" in db["book_files"].columns_dict
@@ -1130,6 +1164,7 @@ def count_search_books(db: "Database", query: str, *, fts: bool = False) -> int:
     query = resolve_query(query, fts=fts)
     if not query:
         return 0
+    query = _limit_columns(db, query, fts=fts)
     return db.execute(
         "SELECT count(*) FROM books_fts "
         "JOIN books b ON books_fts.rowid = b.id "
@@ -1359,12 +1394,28 @@ _MISSING_FILES_MIGRATION = Migration(
     ensure_schema=_ensure_missing_since_schema,
 )
 
+
+# Publisher search migration.
+def _ensure_publisher_search_schema(db: "Database") -> None:
+    """The search index is part of the core schema."""
+
+
+_PUBLISHER_SEARCH_MIGRATION = Migration(
+    target=7,
+    description="make the publisher searchable",
+    apply=_drop_fts,  # the schema repair recreates it with every column
+    adds={},
+    ensure_schema=_ensure_publisher_search_schema,
+    rebuilds_search=True,
+)
+
 _MIGRATIONS = (
     _FILE_STATS_MIGRATION,
     _FINGERPRINT_MIGRATION,
     _AUTHORS_AND_DESCRIPTION_MIGRATION,
     _BOOK_FILES_MIGRATION,
     _MISSING_FILES_MIGRATION,
+    _PUBLISHER_SEARCH_MIGRATION,
 )
 _BOOKS_COLUMNS.update(
     {

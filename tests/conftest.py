@@ -130,16 +130,26 @@ def stored_files(db) -> list[dict]:
 
 
 def downgrade_database(db, version: int) -> None:
-    """Return a database to the layout of schema versions 2 to 5, then close it.
+    """Return a database to the layout of schema versions 2 to 6, then close it.
 
     Those before 5 have one record for each file, so a book with several files
     becomes several records.
     """
+    from ebdx import db as store
     from ebdx.db import _drop_fts
 
-    if version == 5:
-        db.execute("ALTER TABLE book_files DROP COLUMN missing_since")
-        db.execute("PRAGMA user_version = 5")
+    if version >= 5:
+        # These have a search index, but without the publisher.
+        _drop_fts(db)
+        with pytest.MonkeyPatch.context() as patch:
+            earlier = tuple(column for column in store._FTS_COLUMNS if column != "publisher")
+            patch.setattr(store, "_FTS_COLUMNS", earlier)
+            store._create_schema(db)
+            store._repopulate_fts(db)
+        if version == 5:
+            db.execute("ALTER TABLE book_files DROP COLUMN missing_since")
+        db.execute(f"PRAGMA user_version = {version}")
+        db.conn.commit()
         db.conn.close()
         return
 

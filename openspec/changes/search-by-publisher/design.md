@@ -59,7 +59,7 @@ FTS5 ranks by a formula that includes the length of a book's whole indexed text.
 
 The migration drops the index, as in versions 4 and 5, and the usual repair recreates it. Rebuilding took 0.06 s for the maintainer's library. No stored value changes, so books are not read again and the metadata version stays as it is.
 
-A dry run can still search a version 6 database, since the wrapped query names only columns that its index has. A query that names the publisher fails there, and is reported as waiting for the migration.
+A dry run can still search a version 6 database, since the wrapped query names only the columns that the index at hand has. Later versions that add columns stay searchable the same way. A query that names the publisher fails there, and is reported as waiting for the migration.
 
 ## Risks / Trade-offs
 
