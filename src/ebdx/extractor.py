@@ -27,9 +27,9 @@ _OPF_ROLE = "{http://www.idpf.org/2007/opf}role"
 # Markup is recognised by name because descriptions of programming books hold
 # code such as ``std::vector<int>``, which an HTML parser would take for a tag.
 _BLOCK_TAGS = (
-    *("address", "article", "aside", "blockquote", "br", "center", "dd", "div", "dl", "dt"),
-    *("footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "ol", "p", "pre"),
-    *("section", "table", "tbody", "td", "th", "thead", "tr", "ul"),
+    *("address", "article", "aside", "blockquote", "body", "br", "center", "dd", "div"),
+    *("dl", "dt", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "html", "li"),
+    *("ol", "p", "pre", "section", "table", "tbody", "td", "th", "thead", "tr", "ul"),
 )
 _INLINE_TAGS = (
     *("a", "b", "big", "cite", "code", "em", "font", "i", "img", "s", "small", "span"),

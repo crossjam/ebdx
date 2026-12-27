@@ -209,6 +209,7 @@ def test_every_author_is_extracted_with_a_role(tmp_path, metadata, authors, text
         ("<p>One.</p><p>Two<br/>three</p>", "One. Two three"),
         ("<p>D<b>un</b>e &amp; more</p>", "Dune & more"),
         ("&lt;p&gt;Escaped &amp;amp; twice&lt;/p&gt;", "Escaped & twice"),
+        ("<html><body>Blurb</body></html>", "Blurb"),
         ("AT&amp;T", "AT&T"),
         ("Use std::vector<int> and <stdio.h>.", "Use std::vector<int> and <stdio.h>."),
         ('<a href="x">Link</a> if a < b', "Link if a < b"),
