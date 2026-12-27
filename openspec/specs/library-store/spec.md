@@ -46,7 +46,7 @@ role. Saving a book again SHALL replace its earlier links.
 
 ### Requirement: Full-text index tracks the book records
 
-The store SHALL maintain a full-text index over book title, the names of all its authors, series, tags, and description that reflects the current contents of the book records after every insert, update, and delete.
+The store SHALL maintain a full-text index over book title, the names of all its authors, series, tags, description, and publisher that reflects the current contents of the book records after every insert, update, and delete.
 
 #### Scenario: New book becomes findable
 
@@ -62,6 +62,12 @@ The store SHALL maintain a full-text index over book title, the names of all its
 
 - **WHEN** a book record is deleted
 - **THEN** a full-text query matching its former title does not return it
+
+#### Scenario: The publisher is indexed
+
+- **WHEN** a book is saved, or a database from before the publisher was indexed is upgraded
+- **THEN** a full-text query for a word of its publisher, limited to the publisher, returns that
+  book
 
 ### Requirement: Incompatible existing databases are rebuilt, not silently misread
 
