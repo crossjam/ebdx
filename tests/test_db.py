@@ -1510,7 +1510,7 @@ def test_a_version_3_library_keeps_its_rows_and_stays_searchable(tmp_path):
 
     assert records == [], "an expected rebuild was reported as damage"
     assert list(migrated["authors"].rows) == authors
-    new = {"description": "", "metadata_version": 0}
+    new = {"description": "", "metadata_version": 0, "missing_since": None}
     files = {row["id"]: row for row in stored_files(migrated)}
     for book, author in zip(books, ["Frank Herbert", ""], strict=True):
         assert files[book["id"]] == {**book, "book_id": book["id"], "author": author, **new}

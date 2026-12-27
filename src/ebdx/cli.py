@@ -44,12 +44,23 @@ SEARCH_FIELDS = (
     "path",
     "description",
     "paths",
+    "missing",
+    "missing_paths",
 )
 DISCOVERY_FIELDS = ("filename", "parent", "path")
 SCHEMA_FIELDS = ("name", "type", "sql")
 # A new database is created only under one of these names.
 DATABASE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
-INDEX_FIELDS = ("total", "indexed", "updated", "skipped", "failed", "dry_run")
+INDEX_FIELDS = (
+    "total",
+    "indexed",
+    "updated",
+    "skipped",
+    "failed",
+    "missing",
+    "restored",
+    "dry_run",
+)
 
 
 def _configure_logging(*, verbose: bool, quiet: bool) -> None:
@@ -325,6 +336,8 @@ def _dry_run_index(
                 ("Would update", str(stats["updated"])),
                 ("Would skip", str(stats["skipped"])),
                 ("Would fail", str(stats["failed"])),
+                ("Would mark missing", str(stats["missing"])),
+                ("Would restore", str(stats["restored"])),
             ],
         )
     )
@@ -572,7 +585,22 @@ def index(ctx: click.Context, root: Path, database, jobs: int | None, full: bool
     summary.add_row("Updated", str(stats.get("updated", 0)))
     summary.add_row("Skipped", str(stats.get("skipped", 0)))
     summary.add_row("Failed", str(stats["failed"]))
+    summary.add_row("Newly missing", str(stats["missing"]))
+    summary.add_row("Restored", str(stats["restored"]))
     console.print(summary)
+
+
+def _path_note(row: dict) -> str:
+    """Say what a search result's one displayed path leaves out."""
+    notes = []
+    if row["missing"]:
+        notes.append("missing")
+    others = len(row["paths"]) - 1
+    if others:
+        notes.append(f"+{others} more")
+        if row["missing_paths"] and not row["missing"]:
+            notes.append(f"{len(row['missing_paths'])} missing")
+    return f" ({', '.join(notes)})" if notes else ""
 
 
 @cli.command()
@@ -715,13 +743,12 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
 
     for row in results:
         series_index = row.get("series_index")
-        others = len(row["paths"]) - 1
         table.add_row(
             row["title"],
             row["author"],
             row.get("series") or "",
             "" if series_index is None else str(series_index),
-            row["path"] + (f" (+{others} more)" if others else ""),
+            row["path"] + _path_note(row),
         )
 
     console.print(table)

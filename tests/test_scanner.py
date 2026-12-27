@@ -28,6 +28,9 @@ from ebdx.extractor import METADATA_VERSION
 from ebdx.progress import log_sink
 from ebdx.scanner import iter_epub_files, iter_files, plan_index, scan_and_index
 
+# The counts of a run in which no file has disappeared or returned.
+UNMOVED = {"missing": 0, "restored": 0}
+
 
 def test_scan_and_index_stores_an_extracted_epub(tmp_path, make_epub):
     library = tmp_path / "library"
@@ -82,6 +85,7 @@ def test_empty_directory_reports_zero(tmp_path):
         "updated": 0,
         "skipped": 0,
         "failed": 0,
+        **UNMOVED,
     }
 
 
@@ -101,7 +105,7 @@ def test_second_run_skips_files_with_matching_complete_facts(tmp_path, make_epub
 
     monkeypatch.setattr(extractor, "extract_metadata", extraction_should_not_run)
     second = scan_and_index(library, db)
-    assert second == {"total": 2, "indexed": 0, "updated": 0, "skipped": 2, "failed": 0}
+    assert second == {"total": 2, "indexed": 0, "updated": 0, "skipped": 2, "failed": 0, **UNMOVED}
     assert db["books"].count == 2
 
 
@@ -129,7 +133,7 @@ def test_incomplete_saved_facts_force_a_refresh(tmp_path, make_epub):
 
     stats = scan_and_index(library, db)
 
-    assert stats == {"total": 1, "indexed": 0, "updated": 1, "skipped": 0, "failed": 0}
+    assert stats == {"total": 1, "indexed": 0, "updated": 1, "skipped": 0, "failed": 0, **UNMOVED}
     assert stored_files(db)[0]["fingerprint"] is not None
 
 
@@ -177,6 +181,7 @@ def test_file_changed_during_extraction_is_deferred_until_it_is_stable(
         "updated": 0,
         "skipped": 0,
         "failed": 1,
+        **UNMOVED,
     }
     assert db["books"].count == 0
 
@@ -186,6 +191,7 @@ def test_file_changed_during_extraction_is_deferred_until_it_is_stable(
         "updated": 0,
         "skipped": 0,
         "failed": 0,
+        **UNMOVED,
     }
     assert next(db["books"].rows)["title"] == "After"
     assert epub_path.exists()
@@ -216,6 +222,7 @@ def test_plan_index_predicts_deferral_of_a_file_changed_during_extraction(
         "updated": 0,
         "skipped": 0,
         "failed": 1,
+        **UNMOVED,
     }
 
 
@@ -290,7 +297,7 @@ def test_plan_index_handles_a_pre_path_database(tmp_path, make_epub):
 
     stats = plan_index(library, get_database(str(db_path), read_only=True))
 
-    assert stats == {"total": 2, "indexed": 2, "updated": 0, "skipped": 0, "failed": 0}
+    assert stats == {"total": 2, "indexed": 2, "updated": 0, "skipped": 0, "failed": 0, **UNMOVED}
 
 
 def test_plan_index_matches_a_real_run_on_a_pre_path_database(tmp_path, make_epub):
@@ -315,6 +322,7 @@ def test_plan_index_without_a_database_counts_every_file_as_new(tmp_path, make_e
         "updated": 0,
         "skipped": 0,
         "failed": 0,
+        **UNMOVED,
     }
 
 
@@ -439,7 +447,7 @@ def test_plan_counts_a_symlink_to_an_indexed_file_as_an_update(tmp_path, make_ep
     planned = plan_index(library, None)
     actual = scan_and_index(library, get_database(str(tmp_path / "ebdx.db")))
 
-    assert planned == {"total": 2, "indexed": 1, "updated": 0, "skipped": 1, "failed": 0}
+    assert planned == {"total": 2, "indexed": 1, "updated": 0, "skipped": 1, "failed": 0, **UNMOVED}
     assert planned == actual
 
 
@@ -558,7 +566,7 @@ def test_one_failed_write_does_not_lose_the_rest_of_its_batch(tmp_path, make_epu
 
     stats = scan_and_index(tmp_path / "library", get_database(db_path))
 
-    assert stats == {"total": 3, "indexed": 2, "updated": 0, "skipped": 0, "failed": 1}
+    assert stats == {"total": 3, "indexed": 2, "updated": 0, "skipped": 0, "failed": 1, **UNMOVED}
     assert _stored_titles(db_path) == {"Book 0", "Book 2"}
 
 
@@ -570,7 +578,7 @@ def test_a_batch_sqlite_rolled_back_is_counted_as_failed(tmp_path, make_epub, mo
 
     stats = scan_and_index(tmp_path / "library", get_database(db_path))
 
-    assert stats == {"total": 3, "indexed": 0, "updated": 0, "skipped": 0, "failed": 3}
+    assert stats == {"total": 3, "indexed": 0, "updated": 0, "skipped": 0, "failed": 3, **UNMOVED}
     assert _stored_titles(db_path) == set()
 
 
@@ -627,7 +635,7 @@ def test_the_thread_count_does_not_change_the_result(tmp_path, make_epub, make_c
     make_corrupt_epub("library/book5x.epub")
     library = tmp_path / "library"
     (library / "link.epub").symlink_to(library / "book0.epub")
-    expected = {"total": 14, "indexed": 12, "updated": 0, "skipped": 1, "failed": 1}
+    expected = {"total": 14, "indexed": 12, "updated": 0, "skipped": 1, "failed": 1, **UNMOVED}
 
     assert plan_index(library, None, jobs=jobs) == expected
     db = get_database(tmp_path / "ebdx.db")
@@ -714,8 +722,8 @@ def _change_contents_only(path):
     os.utime(path, ns=(found.st_atime_ns, found.st_mtime_ns))
 
 
-SKIPPED = {"total": 1, "indexed": 0, "updated": 0, "skipped": 1, "failed": 0}
-UPDATED = {"total": 1, "indexed": 0, "updated": 1, "skipped": 0, "failed": 0}
+SKIPPED = {"total": 1, "indexed": 0, "updated": 0, "skipped": 1, "failed": 0, **UNMOVED}
+UPDATED = {"total": 1, "indexed": 0, "updated": 1, "skipped": 0, "failed": 0, **UNMOVED}
 
 
 def test_an_unchanged_file_is_skipped_without_being_read(tmp_path, make_epub, monkeypatch):
@@ -933,6 +941,7 @@ def test_an_interrupted_refresh_resumes_with_the_remaining_books(tmp_path, make_
         "updated": 1,
         "skipped": 2,
         "failed": 0,
+        **UNMOVED,
     }
 
 
@@ -944,7 +953,7 @@ def test_a_book_that_cannot_be_refreshed_keeps_its_record(tmp_path, make_epub):
     contents = path.read_bytes()
     path.write_text("not an epub")
 
-    failed = {"total": 1, "indexed": 0, "updated": 0, "skipped": 0, "failed": 1}
+    failed = {"total": 1, "indexed": 0, "updated": 0, "skipped": 0, "failed": 1, **UNMOVED}
     assert plan_index(path.parent, db) == scan_and_index(path.parent, db) == failed
     assert stored_files(db)[0] == before
     path.write_bytes(contents)

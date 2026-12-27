@@ -33,9 +33,9 @@ from ebdx.utils.file_stats import FileStats
 
 
 def _counts(**counts):
-    full = {"total": 0, "indexed": 0, "updated": 0, "skipped": 0, "failed": 0, **counts}
-    full["total"] = sum(full.values())
-    return full
+    found = {"indexed": 0, "updated": 0, "skipped": 0, "failed": 0}
+    counts = {**found, "missing": 0, "restored": 0, **counts}
+    return {"total": sum(counts[name] for name in found), **counts}
 
 
 def _index(library, db_path, *, jobs=1, full=False):
@@ -206,7 +206,7 @@ def test_an_upgrade_merges_the_records_of_identical_files(tmp_path):
     for file in files:
         old = before[file["path"]]
         expected_id = kept if file["fingerprint"] == "x" else old["id"]
-        assert file == {**old, "id": expected_id, "book_id": expected_id}
+        assert file == {**old, "id": expected_id, "book_id": expected_id, "missing_since": None}
     assert db["book_authors"].count == 4
     assert [hit["paths"] for hit in search_books(db, "x")] == [["/a.epub", "/b.epub", "/c.epub"]]
     assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -245,7 +245,7 @@ def test_a_failed_upgrade_leaves_the_old_database(tmp_path):
     assert get_database(db_path)["books"].count == 4
 
 
-@pytest.mark.parametrize("version", [2, 3, 4])
+@pytest.mark.parametrize("version", [2, 3, 4, 5])
 def test_every_earlier_version_is_recognised_and_planned_exactly(library, version):
     root, db_path = library
     shutil.copy2(root / "a.epub", root / "copy.epub")
@@ -257,7 +257,7 @@ def test_every_earlier_version_is_recognised_and_planned_exactly(library, versio
     assert plan_mode(old).mode == "compare"
 
     stats = _index(root, db_path)
-    if version == 4:
+    if version >= 4:
         assert stats == _counts(skipped=3)
     else:
         assert stats["updated"] >= 2 and not stats["indexed"]
@@ -499,12 +499,17 @@ def test_copies_of_a_book_lost_with_its_batch_are_stored(tmp_path, make_epub, mo
     assert [file["title"] for file in stored_files(db)] == ["Alpha"]
 
 
+CHANGES = ["move", "copy", "overwrite", "swap", "edit", "touch", "delete", "delete", "restore"]
+
+
 @pytest.mark.parametrize("seed", range(6))
 def test_random_changes_give_one_result_however_they_are_indexed(
     tmp_path, make_epub, monkeypatch, seed
 ):
     """Dry and real runs, thread counts, and batch sizes must all agree."""
     rng = random.Random(seed)
+    trash = tmp_path / "trash"
+    trash.mkdir()
     root = tmp_path / "library"
     for i in range(6):
         make_epub(f"library/{i}.epub", title=f"Title {i}")
@@ -518,7 +523,7 @@ def test_random_changes_give_one_result_however_they_are_indexed(
             files = sorted(root.iterdir())
             one, two = rng.sample(files, 2)
             new = root / f"{rng.randrange(100)}-{step}{change}.epub"
-            match rng.choice(["move", "copy", "overwrite", "swap", "edit", "touch", "delete"]):
+            match rng.choice(CHANGES):
                 case "move":
                     one.rename(new)
                 case "copy":
@@ -534,23 +539,31 @@ def test_random_changes_give_one_result_however_they_are_indexed(
                 case "touch":
                     os.utime(one, (step + 1, change + 1))
                 case "delete" if len(files) > 3:
-                    one.unlink()
+                    one.rename(trash / one.name)
+                case "restore" if any(trash.iterdir()):
+                    back = rng.choice(sorted(trash.iterdir()))
+                    back.rename(root / back.name)
 
         results = []
         for db_path, (jobs, batch_size) in zip(databases, variants, strict=True):
             monkeypatch.setattr(scanner, "_BATCH_SIZE", batch_size)
             stats = _index(root, db_path, jobs=jobs, full=step == 3)
             files = [
-                {key: value for key, value in file.items() if key != "indexed_at"}
+                {
+                    **{key: value for key, value in file.items() if key != "indexed_at"},
+                    "missing_since": file["missing_since"] is not None,
+                }
                 for file in stored_files(get_database(db_path))
             ]
             results.append((stats, files))
-            assert _index(root, db_path)["skipped"] == stats["total"]
+            assert _index(root, db_path) == _counts(skipped=stats["total"])
         assert all(result == results[0] for result in results)
 
         _, files = results[0]
         import ebdx.extractor as extractor
 
+        for file in files:
+            assert file["missing_since"] == (not Path(file["path"]).exists())
         titles = {file["path"]: file["title"] for file in files}
         for path in root.iterdir():
             assert titles[str(path)] == (extractor.extract_metadata(path) or {})["title"]

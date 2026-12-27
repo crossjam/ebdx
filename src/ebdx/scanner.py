@@ -6,6 +6,7 @@ for indexing into the database.
 """
 
 import itertools
+import os
 import sqlite3
 import time
 from collections import deque
@@ -185,20 +186,43 @@ def _settle(
 
 
 def _find_gone(reading: _Reading, known: KnownBooks) -> _Reading:
-    """Note which of a book's other files no longer exist, if this one is new to it.
+    """Note which of a book's other files no longer exist, if this one is new to it."""
+    others = known.other_paths(reading.resolved, _match(reading, known))
+    gone = tuple(other for other in others if _is_gone(other))
+    return reading._replace(gone=gone) if gone else reading
 
-    Only a definite absence counts. A file that cannot be examined, on a disk
-    with errors for example, may still be there.
+
+def _is_gone(path: str) -> bool:
+    """Whether there is definitely nothing at a path.
+
+    A file that cannot be examined, on a disk with errors for example, may
+    still be there.
     """
-    gone = []
-    for other in known.other_paths(reading.resolved, _match(reading, known)):
-        try:
-            Path(other).stat()
-        except (FileNotFoundError, NotADirectoryError):
-            gone.append(other)
-        except OSError as e:
-            logger.info(f"Cannot tell whether {other} still exists: {e}")
-    return reading._replace(gone=tuple(gone)) if gone else reading
+    try:
+        Path(path).stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError as e:
+        logger.info(f"Cannot tell whether {path} still exists: {e}")
+    return False
+
+
+def _find_missing(root: Path, known: KnownBooks, found: set[str]) -> tuple[list[str], list[str]]:
+    """Return the recorded files that a run found missing, and those that returned.
+
+    Only files beneath the root can be found missing, because nothing else was
+    looked for. Neither list holds a file whose mark is already right.
+    """
+    beneath = os.path.join(root.resolve(), "")
+    missing = [
+        path
+        for path in known.facts
+        if path not in found
+        and path not in known.missing
+        and path.startswith(beneath)
+        and _is_gone(path)
+    ]
+    return missing, sorted(known.missing & found)
 
 
 def _replace_gone(
@@ -414,7 +438,9 @@ def scan_and_index(
         moved, or another copy of a known book, ``skipped``
         whose contents are unchanged since they were saved, and ``failed``
         not indexed because they could not be read, changed while being read,
-        or could not be stored.
+        or could not be stored. Apart from these, ``missing`` recorded files
+        beneath the root were newly found to be gone, and ``restored`` ones
+        marked as missing were found again.
     """
     if console is None:
         console = Console()
@@ -423,10 +449,11 @@ def scan_and_index(
     epub_files = _find_epub_files(root, show_progress=show_progress)
     console.print(f"[cyan]Found {len(epub_files)} EPUB file(s)[/cyan]")
 
-    stats = {"total": len(epub_files), "indexed": 0, "updated": 0, "skipped": 0, "failed": 0}
+    stats = _new_stats(len(epub_files))
 
+    known = KnownBooks.load(db)
+    found: set[str] = set()
     if epub_files:
-        known = KnownBooks.load(db)
 
         def read(path: Path) -> _Reading:
             return _read_file(path, known, full=full)
@@ -439,6 +466,7 @@ def scan_and_index(
         ):
             try:
                 for _, reading in zip(tracked, readings, strict=True):
+                    found.add(reading.resolved)
                     if reading.problem is not None and reading.facts.fingerprint is not None:
                         # It may be a copy of a book still in the batch, which
                         # would make its unreadable metadata unnecessary.
@@ -463,8 +491,32 @@ def scan_and_index(
                 # it had already read are kept.
                 writer.flush()
 
+    # Only now, when every file has been looked for and moves are settled.
+    _mark_missing(db, stats, *_find_missing(root, known, found))
     _remove_unused_books(db)
     return stats
+
+
+def _new_stats(total: int) -> dict:
+    """Return the counts of a run that has not begun."""
+    counted = ("indexed", "updated", "skipped", "failed", "missing", "restored")
+    return {"total": total, **dict.fromkeys(counted, 0)}
+
+
+def _mark_missing(
+    db: sqlite_utils.Database, stats: dict, missing: list[str], returned: list[str]
+) -> None:
+    """Store which files are missing, and count the changes."""
+    from ebdx.db import mark_missing_files
+
+    if not missing and not returned:
+        return  # without taking a write lock
+    try:
+        counts = mark_missing_files(db, missing, returned, _index_timestamp())
+    except sqlite3.Error as e:
+        logger.error(f"Failed to record which files are missing: {e}")
+    else:
+        stats["missing"], stats["restored"] = counts
 
 
 def _retry_if_known(
@@ -551,13 +603,11 @@ def plan_index(
     epub_files = _find_epub_files(root, show_progress=show_progress)
     console.print(f"[cyan]Found {len(epub_files)} EPUB file(s)[/cyan]")
 
-    stats = {"total": len(epub_files), "indexed": 0, "updated": 0, "skipped": 0, "failed": 0}
-
-    if not epub_files:
-        return stats
+    stats = _new_stats(len(epub_files))
 
     known = KnownBooks.load(db) if mode == "compare" and db is not None else KnownBooks()
     new_ids = itertools.count(-1, -1)  # never those of stored books
+    found: set[str] = set()
 
     def read(path: Path) -> _Reading:
         return _read_file(path, known, full=full)
@@ -568,6 +618,7 @@ def plan_index(
         file_progress(epub_files, "Extracting metadata", enabled=show_progress) as tracked,
     ):
         for _, reading in zip(tracked, readings, strict=True):
+            found.add(reading.resolved)
             reading, match = _settle(_retry_if_known(reading, known, read), known, read)
             if reading.problem is not None:
                 logger.warning(reading.problem)
@@ -588,4 +639,6 @@ def plan_index(
                 )
                 known.commit()
 
+    missing, returned = _find_missing(root, known, found)
+    stats["missing"], stats["restored"] = len(missing), len(returned)
     return stats

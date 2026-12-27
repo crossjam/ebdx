@@ -47,7 +47,10 @@ Indexing complete!
 │ Total found   │     3 │
 │ Newly indexed │     3 │
 │ Updated       │     0 │
+│ Skipped       │     0 │
 │ Failed        │     0 │
+│ Newly missing │     0 │
+│ Restored      │     0 │
 └───────────────┴───────┘
 
 $ ebdx search Asimov
@@ -69,13 +72,17 @@ $ ebdx index ~/books
 │ Total found   │     3 │
 │ Newly indexed │     0 │
 │ Updated       │     0 │
+│ Skipped       │     3 │
 │ Failed        │     0 │
+│ Newly missing │     0 │
+│ Restored      │     0 │
 ```
 
 A file is newly indexed only if neither its path nor its contents were known.
 A moved file, or another copy of a known book, is counted as updated
 ([Moving and copying files](#moving-and-copying-files)).
 A file that cannot be read is counted under `Failed` and the run continues.
+`Newly missing` and `Restored` count [files that have disappeared or returned](#missing-files).
 
 An EPUB whose size or modification time has changed is checked against a fingerprint of
 its zip directory, which lists every file inside with its checksum.
@@ -169,14 +176,19 @@ Explicit `--safe-csv` or `--no-safe-csv` goes before the command, requires
 | Command | Record fields |
 | --- | --- |
 | `discover` | `filename`, `parent`, full resolved `path` |
-| `search` | `id`, `title`, `author`, `series`, `series_index`, `path`, `description`, `paths` |
-| `index` | `total`, `indexed`, `updated`, `skipped`, `failed`, `dry_run` |
+| `search` | `id`, `title`, `author`, `series`, `series_index`, `path`, `description`, `paths`, `missing`, `missing_paths` |
+| `index` | `total`, `indexed`, `updated`, `skipped`, `failed`, `missing`, `restored`, `dry_run` |
 | `schema` | `name`, `type`, `sql` |
 | `about` | `version`, `summary`, `repository`, `data_directory`, `database` |
 | `version` | `version` |
 
-`paths` lists every file that holds the book, in path order, and `path` is the first of them.
-In CSV, `paths` is the text of a JSON array.
+`paths` lists every file that holds the book, in path order, and `missing_paths` those that
+were [missing](#missing-files) when last looked for.
+`path` is the first that was not, and `missing` is true if all of them were.
+In CSV, `paths` and `missing_paths` are the text of JSON arrays.
+
+In index results, `total` is the sum of `indexed`, `updated`, `skipped`, and `failed`.
+`missing` and `restored` are counted separately.
 
 JSON emits arrays for listings and one object for index, about, and version.
 JSONL emits one object per line; indexing emits one summary line.
@@ -211,6 +223,13 @@ for each file. Join it to `books` to list files, or to find books stored more th
 $ ebdx sql query --csv "select title, path from books join book_files on book_id = id"
 $ ebdx sql query --table "select title, count(*) as copies from books
     join book_files on book_id = id group by id having copies > 1"
+```
+
+List the files that are missing, longest first:
+
+```console
+$ ebdx sql query --table "select title, path, missing_since from books
+    join book_files on book_id = id where missing_since is not null order by missing_since"
 ```
 
 The group opens the database through SQLite’s read-only mode and rejects writes,
@@ -329,6 +348,8 @@ Asking is cheaper and cannot be wrong.
 A book appears once however many copies of its file there are.
 The table shows the first path and counts the others, as in `/home/you/books/dune.epub (+2
 more)`; the [structured formats](#structured-output) list them all.
+If some are [missing](#missing-files), the table shows one that is not.
+A book whose files are all missing is still listed, with `(missing)` after its path.
 
 ### Dry run
 
@@ -349,16 +370,18 @@ Would: create the books, authors, and full-text schema
 Found 3 EPUB file(s)
 
 Dry run complete — no changes were made.
- Indexing Summary (dry
-          run)
-┏━━━━━━━━━━━━━━┳━━━━━━━┓
-┃ Metric       ┃ Count ┃
-┡━━━━━━━━━━━━━━╇━━━━━━━┩
-│ Total found  │     3 │
-│ Would index  │     3 │
-│ Would update │     0 │
-│ Would fail   │     0 │
-└──────────────┴───────┘
+ Indexing Summary (dry run)
+┏━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┓
+┃ Metric             ┃ Count ┃
+┡━━━━━━━━━━━━━━━━━━━━╇━━━━━━━┩
+│ Total found        │     3 │
+│ Would index        │     3 │
+│ Would update       │     0 │
+│ Would skip         │     0 │
+│ Would fail         │     0 │
+│ Would mark missing │     0 │
+│ Would restore      │     0 │
+└────────────────────┴───────┘
 ```
 
 The counts are the ones a real run would produce, because both compare files with the stored
@@ -367,10 +390,13 @@ books in the same way. Adding one book to an indexed library, and renaming anoth
 ```console
 $ ebdx --dry-run index ~/books
 ...
-│ Total found  │     4 │
-│ Would index  │     1 │
-│ Would update │     1 │
-│ Would fail   │     0 │
+│ Total found        │     4 │
+│ Would index        │     1 │
+│ Would update       │     1 │
+│ Would skip         │     2 │
+│ Would fail         │     0 │
+│ Would mark missing │     0 │
+│ Would restore      │     0 │
 ```
 
 A file that cannot be read is still counted under `Would fail` — determining that needs
@@ -452,6 +478,19 @@ When a book is found at a new path, `ebdx` drops its other paths at which nothin
 including those on a drive that is not connected.
 Indexing that drive again adds them back.
 
+### Missing files
+
+When `ebdx index` finishes reading a directory, it checks the files recorded beneath it that it
+did not find, and marks those that no longer exist.
+Nothing is deleted: the drive may only be unplugged, and the book’s metadata is still true.
+The mark is cleared when the file is next found, without opening it if it has not changed.
+
+- Only files beneath the directory you index are checked.
+- If a drive or share is not mounted but its empty mount point is indexed, every book beneath it
+  is marked. Mount it and index it again to clear the marks.
+- `search` goes by the marks and does not look at the disk, so they are as recent as the last
+  `index` of that directory.
+
 ### Upgrading
 
 A database from an earlier version is upgraded in place the first time it is opened, without
@@ -483,8 +522,8 @@ These are deliberate for now, not oversights:
   no migration.
 - **`.epub` only.** No other formats, no cover extraction, no indexing of book text —
   metadata only.
-- **No pruning.** Deleted files are not noticed. Their paths stay until the same book is
-  found at a new path, and a book whose only file was deleted stays in search results.
+- **No pruning.** Books whose files were deleted are [marked as missing](#missing-files), but
+  there is no command to remove them.
 
 ## Development
 
