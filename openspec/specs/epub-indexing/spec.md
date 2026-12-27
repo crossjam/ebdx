@@ -57,7 +57,7 @@ Extraction SHALL return the available metadata for a readable EPUB, and SHALL si
 #### Scenario: Valid EPUB yields metadata
 
 - **WHEN** metadata is extracted from a well-formed EPUB
-- **THEN** the title, author, publisher, language, and subject tags recorded in the file are returned
+- **THEN** the title, authors, publisher, language, subject tags, and description recorded in the file are returned
 
 #### Scenario: Missing fields come back empty, not absent
 
@@ -90,6 +90,14 @@ modification time are non-null and it has a saved fingerprint or SHA-256 content
   any changed facts SHALL be saved. Content hashes SHALL decide when both are known;
   otherwise fingerprints SHALL.
 - Otherwise metadata SHALL be extracted and stored against the file's absolute path.
+
+A record SHALL note which version of the extracted metadata it holds. If that version is
+older than the one the tool now extracts, the file's metadata SHALL be extracted and stored
+whatever its saved facts say. If the file's size and modification time are unchanged, no
+new content hash was computed, and no saved fingerprint differs from the current one, a
+saved content hash SHALL be kept. Only files beneath the given root
+are read, so records for books elsewhere keep their older metadata until their own root is
+indexed.
 
 Full verification SHALL NOT treat a file as unchanged if its content hash could not be
 computed.
@@ -153,6 +161,30 @@ again over an unchanged library SHALL leave the number of stored books unchanged
 - **THEN** an ordinary run skips it, and a full run detects the change if a content hash
   was saved, refreshing the record if the metadata can still be read and otherwise
   counting the file as failed and leaving its record unchanged
+
+#### Scenario: Unchanged books gain newly supported metadata once
+
+- **WHEN** a library indexed by an earlier version is indexed after an upgrade that adds
+  extracted metadata
+- **THEN** every readable book beneath the given root is reported as updated and holds the
+  new metadata, and the next run over that root skips it without opening it
+
+#### Scenario: A refresh with full verification saves the new hash
+
+- **WHEN** a book due for a refresh has changed without its size or modification time
+  changing, and full verification is requested
+- **THEN** its record holds the content hash computed by that run
+
+#### Scenario: An interrupted refresh resumes
+
+- **WHEN** a run that is refreshing metadata is interrupted and `index` is run again
+- **THEN** books already refreshed are skipped and only the remaining ones are read
+
+#### Scenario: A book that cannot be read keeps its record
+
+- **WHEN** a book due for a refresh cannot be read
+- **THEN** it is counted as failed, its existing record is unchanged, and the next run tries
+  it again
 
 ### Requirement: One bad file does not stop the run
 
@@ -235,3 +267,38 @@ and the order in which new books are stored SHALL NOT depend on how many.
 
 - **WHEN** the same library is indexed into new databases with one and with several jobs
 - **THEN** both runs report the same counts and store the same books in the same order
+
+### Requirement: Every author is extracted with its role
+
+Extraction SHALL return every creator recorded in the EPUB, in document order, with the
+role the EPUB assigns to it in either its EPUB 2 or EPUB 3 form. A creator without a role
+SHALL be returned with an empty one. A blank creator, or one that repeats both the name and
+the role of an earlier one, SHALL be omitted. A creator entry SHALL NOT be split into
+several names.
+
+#### Scenario: Several authors
+
+- **WHEN** an EPUB records an author and an illustrator
+- **THEN** both are returned in document order with their roles
+
+#### Scenario: A blank creator comes first
+
+- **WHEN** an EPUB's first creator is blank and its second is not
+- **THEN** the second is returned as the first author
+
+### Requirement: Descriptions are extracted as plain text
+
+Extraction SHALL return the EPUB's first non-blank description with HTML markup removed,
+entities decoded, and whitespace collapsed. Text in angle brackets that is not HTML SHALL
+be kept in a description that contains no HTML.
+
+#### Scenario: An HTML description
+
+- **WHEN** a description contains HTML, whether escaped once or twice
+- **THEN** its text is returned without tags or entities, and with words in separate
+  paragraphs still separated
+
+#### Scenario: A description mentioning code
+
+- **WHEN** a plain-text description contains `std::vector<int>`
+- **THEN** it is returned unchanged

@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 import sqlite_utils
+from conftest import downgrade_database
+from loguru import logger
 
 from ebdx import db as db_module
 from ebdx.db import (
@@ -1019,14 +1021,17 @@ def test_file_stats_migration_opens_an_existing_version_1_database(tmp_path):
         foreign_keys=["author_id"],
     )
     legacy["books"].create_index(["path"], unique=True)
-    saved = save_book(legacy, _book(title="Dune"))
+    author_id = legacy["authors"].insert({"name": "Frank Herbert"}).last_pk
+    book_id = (
+        legacy["books"].insert({"path": "/d.epub", "title": "Dune", "author_id": author_id}).last_pk
+    )
     legacy.execute("PRAGMA user_version = 1")
     legacy.conn.close()
 
     migrated = get_database(str(db_path))
 
     assert migrated.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-    row = migrated["books"].get(saved.id)
+    row = migrated["books"].get(book_id)
     assert row["title"] == "Dune"
     # Facts and indexing time for a legacy row are unknown until it is re-indexed.
     assert {column: row[column] for column in ("file_size", "file_mtime", "content_hash")} == {
@@ -1386,3 +1391,114 @@ def test_read_only_open_does_not_apply_pending_migrations(tmp_path, with_migrati
     assert _schema_fingerprint(db_path) == before
     assert readonly.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     assert "extra" not in readonly["books"].columns_dict
+
+
+# --- several authors and descriptions ----------------------------------------
+
+
+def _links(db, book_id):
+    """A book's stored authors as (name, role), in order."""
+    return [
+        tuple(row)
+        for row in db.execute(
+            "SELECT a.name, l.role FROM book_authors l JOIN authors a ON a.id = l.author_id "
+            "WHERE l.book_id = ? ORDER BY l.position",
+            [book_id],
+        )
+    ]
+
+
+def _hits(db, query, **options):
+    return [hit["title"] for hit in search_books(db, query, **options)]
+
+
+def test_every_author_is_linked_searchable_and_shown(tmp_path):
+    db = get_database(tmp_path / "a.db")
+    authors = [("Andy Hunt", "aut"), ("Dave Thomas", ""), ("Andy Hunt", "ill")]
+
+    saved = save_book(db, _book(author="Andy Hunt, Dave Thomas", authors=authors))
+
+    assert _links(db, saved.id) == authors
+    assert db["authors"].count == 2
+    assert _hits(db, "Hunt") == _hits(db, "Thomas") == ["Dune"]
+    assert search_books(db, "Thomas")[0]["author"] == "Andy Hunt, Dave Thomas"
+
+
+def test_saving_again_replaces_the_authors_and_their_search_terms(tmp_path):
+    db = get_database(tmp_path / "a.db")
+    first = save_book(db, _book(author="One, Two", authors=[("One", ""), ("Two", "")]))
+    second = save_book(db, _book(author="Three", authors=[("Three", "edt")]))
+
+    assert second.id == first.id
+    assert _links(db, second.id) == [("Three", "edt")]
+    assert _hits(db, "Two") == []
+    assert _hits(db, "Three") == ["Dune"]
+
+
+@pytest.mark.parametrize(("author", "links"), [("Solo", [("Solo", "")]), ("", [])])
+def test_a_single_author_needs_no_list(tmp_path, author, links):
+    db = get_database(tmp_path / "a.db")
+    saved = save_book(db, _book(author=author))
+
+    assert _links(db, saved.id) == links
+    assert _hits(db, "Dune") == ["Dune"]
+
+
+def test_descriptions_are_indexed_updated_and_removed(tmp_path):
+    db = get_database(tmp_path / "a.db")
+    saved = save_book(db, _book(description="A desert planet."))
+    assert _hits(db, "desert") == _hits(db, "description:desert", fts=True) == ["Dune"]
+    assert _hits(db, "title:desert", fts=True) == []
+    assert search_books(db, "desert")[0]["description"] == "A desert planet."
+
+    save_book(db, _book(description="Spice."))
+    assert _hits(db, "desert") == []
+    assert _hits(db, "Spice") == ["Dune"]
+
+    db["books"].delete(saved.id)
+    left = db.execute("SELECT count(*) FROM books_fts WHERE books_fts MATCH 'Spice'")
+    assert left.fetchone() == (0,)
+
+
+def _schema(db):
+    """Every table, index, and trigger, ignoring how its SQL was laid out."""
+    columns = {table: db[table].columns for table in ("books", "authors", "book_authors")}
+    objects = {
+        (row[0], row[1])
+        for row in db.execute("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+    }
+    return columns, objects
+
+
+def test_a_version_3_library_keeps_its_rows_and_stays_searchable(tmp_path):
+    db_path = tmp_path / "v3.db"
+    db = get_database(db_path)
+    save_book(db, _book(description="Lost in the old version."))
+    save_book(db, _book(path="/library/anon.epub", title="Anonymous", author=""))
+    downgrade_database(db, 3)
+    old = sqlite_utils.Database(str(db_path))
+    books, authors = list(old["books"].rows), list(old["authors"].rows)
+    old.conn.close()
+
+    records = []
+    handler_id = logger.add(lambda m: records.append(m.record), level="WARNING")
+    try:
+        migrated = get_database(db_path)
+    finally:
+        logger.remove(handler_id)
+
+    assert records == [], "an expected rebuild was reported as damage"
+    assert list(migrated["authors"].rows) == authors
+    new = {"description": "", "metadata_version": 0}
+    assert list(migrated["books"].rows) == [
+        {**books[0], "author": "Frank Herbert", **new},
+        {**books[1], "author": "", **new},
+    ]
+    assert _links(migrated, books[0]["id"]) == [("Frank Herbert", "")]
+    assert _links(migrated, books[1]["id"]) == []
+    assert _hits(migrated, "Herbert") == ["Dune"]
+    assert _hits(migrated, "Anonymous") == ["Anonymous"]
+
+    fresh = get_database(tmp_path / "fresh.db")
+    save_book(fresh, _book())  # the first author creates an index over their names
+    assert _schema(migrated) == _schema(fresh)

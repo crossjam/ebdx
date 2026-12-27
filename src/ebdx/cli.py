@@ -35,7 +35,7 @@ class ResultConsole(Console):
 
 
 console = ResultConsole()
-SEARCH_FIELDS = ("id", "title", "author", "series", "series_index", "path")
+SEARCH_FIELDS = ("id", "title", "author", "series", "series_index", "path", "description")
 DISCOVERY_FIELDS = ("filename", "parent", "path")
 SCHEMA_FIELDS = ("name", "type", "sql")
 # A new database is created only under one of these names.
@@ -587,7 +587,8 @@ def index(ctx: click.Context, root: Path, database, jobs: int | None, full: bool
 def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
     """Search for indexed eBooks using full-text search.
 
-    Searches across title, author, series, and tags using SQLite FTS5.
+    Searches across title, all authors, series, tags, and description using
+    SQLite FTS5.
 
     QUERY is literal text: its words are searched for together, and any
     punctuation in it -- an apostrophe, a hyphen, a comma -- is part of the

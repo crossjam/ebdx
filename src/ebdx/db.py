@@ -80,7 +80,7 @@ _FTS_TRIGGERS = ("books_ai", "books_ad", "books_au")
 # table is created from this list, and the query validator below builds its
 # scratch table from the same list so column filters resolve identically.
 # These are plain identifiers written here, never caller input.
-_FTS_COLUMNS = ("title", "author", "series", "tags")
+_FTS_COLUMNS = ("title", "author", "series", "tags", "description")
 
 # The authors table as this build writes it. `name` is read by the FTS triggers
 # and written by save_book's author lookup.
@@ -273,6 +273,7 @@ def _ensure_schema(db: "Database") -> None:
         )
         return
 
+    rebuilds_search = any(m.target > version and m.rebuilds_search for m in _MIGRATIONS)
     tables = db.table_names()
     if version < _BASE_VERSION and "books" in tables:
         logger.info(
@@ -306,8 +307,9 @@ def _ensure_schema(db: "Database") -> None:
             _create_schema(db)
     else:
         # Warn only when there are books whose index is being rebuilt; on a
-        # new database the index is simply absent and nothing was lost.
-        if _stored_book_count(db):
+        # new database the index is simply absent and nothing was lost, and a
+        # migration that changes the index drops it on purpose.
+        if _stored_book_count(db) and not rebuilds_search:
             logger.warning(
                 "The books_fts search index is missing or is not an FTS5 "
                 "table; rebuilding it from the stored books"
@@ -669,9 +671,12 @@ def _quote_identifier(identifier: str) -> str:
 
 
 def _fts_value(column: str, row: str) -> str:
-    """Expression supplying one FTS value from an aliased book row."""
-    if column == "author":
-        return f"(SELECT name FROM authors WHERE id = {row}.author_id)"
+    """Expression supplying one FTS value from an aliased book row.
+
+    Every indexed value is a column of ``books``. Removing an entry from the
+    index means supplying the values it was indexed with, which a trigger can
+    only be sure of when they come from the row that is changing.
+    """
     return f"{row}.{_quote_identifier(column)}"
 
 
@@ -683,9 +688,9 @@ def _repopulate_fts(db: "Database") -> None:
     """Refill ``books_fts`` from ``books`` after the index was rebuilt.
 
     FTS5's own ``'rebuild'`` command is not usable here: it reads the
-    ``content=`` table directly, and ``books`` stores ``author_id`` rather
-    than the ``author`` text the index carries. The same value expressions as
-    the triggers are selected here for every existing row.
+    ``content=`` table directly, and so could not index a value that is not a
+    plain column. The same value expressions as the triggers are selected here
+    for every existing row.
     """
     values = ", ".join(_fts_value(column, "b") for column in _FTS_COLUMNS)
     db.execute(
@@ -707,6 +712,7 @@ def _drop_fts(db: "Database") -> None:
 def _drop_schema(db: "Database") -> None:
     """Drop every ebdx-managed trigger, table, and index."""
     _drop_fts(db)
+    db["book_authors"].drop(ignore=True)
     db["books"].drop(ignore=True)
     db["authors"].drop(ignore=True)
 
@@ -839,7 +845,9 @@ def save_book(db: "Database", book_data: dict) -> SavedBook:
     Args:
         db: The database connection.
         book_data: Book metadata. ``path`` is required and must be non-empty;
-            everything else defaults to empty.
+            everything else defaults to empty. ``author`` is the text that is
+            searched and shown. ``authors`` lists the ``(name, role)`` pairs
+            behind it, and defaults to ``author`` alone.
 
     Returns:
         A :class:`SavedBook` with the row id and whether it was newly created.
@@ -853,37 +861,53 @@ def save_book(db: "Database", book_data: dict) -> SavedBook:
         raise ValueError("save_book requires a non-empty 'path'")
     path = str(Path(path).resolve())
 
-    # lookup() is get-or-create, so an unknown name is inserted and its id
-    # returned in one call.
-    author_id = db["authors"].lookup({"name": book_data.get("author", "")})
+    author = book_data.get("author", "")
+    authors = book_data.get("authors")
+    if authors is None:
+        authors = [(author, "")] if author else []
 
-    fields = {
-        "path": path,
-        "title": book_data.get("title", ""),
-        "author_id": author_id,
-        "series": book_data.get("series", ""),
-        "series_index": book_data.get("series_index"),
-        "publisher": book_data.get("publisher", ""),
-        "published": book_data.get("published", ""),
-        "isbn": book_data.get("isbn", ""),
-        "language": book_data.get("language", ""),
-        "tags": book_data.get("tags", ""),
-    }
-    # Keep future extracted columns flowing through the same path-keyed write
-    # logic once a schema migration adds them to the store.
-    for column in _BOOKS_COLUMNS:
-        if column not in fields and column != "id" and column in book_data:
-            fields[column] = book_data[column]
+    # One transaction, so a book is never stored without its authors.
+    with db.atomic():
+        # lookup() is get-or-create, so an unknown name is inserted and its id
+        # returned in one call. A book without an author refers to the empty name.
+        links = [(db["authors"].lookup({"name": name}), role) for name, role in authors]
+        author_id = links[0][0] if links else db["authors"].lookup({"name": ""})
 
-    books = db["books"]
-    existing_id = next((row["id"] for row in books.rows_where("path = ?", [path])), None)
+        fields = {
+            "path": path,
+            "title": book_data.get("title", ""),
+            "author": author,
+            "author_id": author_id,
+            "series": book_data.get("series", ""),
+            "series_index": book_data.get("series_index"),
+            "publisher": book_data.get("publisher", ""),
+            "published": book_data.get("published", ""),
+            "isbn": book_data.get("isbn", ""),
+            "language": book_data.get("language", ""),
+            "tags": book_data.get("tags", ""),
+            "description": book_data.get("description", ""),
+        }
+        # Keep future extracted columns flowing through the same path-keyed write
+        # logic once a schema migration adds them to the store.
+        for column in _BOOKS_COLUMNS:
+            if column not in fields and column != "id" and column in book_data:
+                fields[column] = book_data[column]
 
-    if existing_id is None:
-        books.insert(fields)
-        result = SavedBook(id=books.last_pk, created=True)
-    else:
-        books.update(existing_id, fields)
-        result = SavedBook(id=existing_id, created=False)
+        books = db["books"]
+        existing_id = next((row["id"] for row in books.rows_where("path = ?", [path])), None)
+
+        if existing_id is None:
+            books.insert(fields)
+            result = SavedBook(id=books.last_pk, created=True)
+        else:
+            books.update(existing_id, fields)
+            result = SavedBook(id=existing_id, created=False)
+
+        db.execute("DELETE FROM book_authors WHERE book_id = ?", [result.id])
+        db.conn.executemany(
+            "INSERT INTO book_authors (book_id, position, author_id, role) VALUES (?, ?, ?, ?)",
+            [(result.id, position, *link) for position, link in enumerate(links)],
+        )
 
     logger.debug(f"{'Inserted' if result.created else 'Updated'} book '{fields['title']}' ({path})")
     return result
@@ -944,10 +968,9 @@ def search_books(
 
     results = db.execute(
         """
-        SELECT b.id, b.path, b.title, a.name as author, b.series, b.series_index
+        SELECT b.id, b.path, b.title, b.author, b.series, b.series_index, b.description
         FROM books_fts
         JOIN books b ON books_fts.rowid = b.id
-        JOIN authors a ON b.author_id = a.id
         WHERE books_fts MATCH ?
         ORDER BY rank
         LIMIT ?
@@ -965,6 +988,7 @@ def search_books(
                 "author": row[3],
                 "series": row[4],
                 "series_index": row[5],
+                "description": row[6],
             }
         )
 
@@ -978,8 +1002,7 @@ def count_search_books(db: "Database", query: str, *, fts: bool = False) -> int:
         return 0
     return db.execute(
         "SELECT count(*) FROM books_fts "
-        "JOIN books b ON books_fts.rowid = b.id "
-        "JOIN authors a ON b.author_id = a.id WHERE books_fts MATCH ?",
+        "JOIN books b ON books_fts.rowid = b.id WHERE books_fts MATCH ?",
         (query,),
     ).fetchone()[0]
 
@@ -1045,7 +1068,75 @@ _FINGERPRINT_MIGRATION = Migration(
     ensure_schema=_ensure_fingerprint_schema,
 )
 
-_MIGRATIONS = (_FILE_STATS_MIGRATION, _FINGERPRINT_MIGRATION)
+
+# All-authors and description migration.
+_AUTHORS_AND_DESCRIPTION_COLUMNS = {
+    "author": AddedColumn(column_type=str, not_null=True, default=""),
+    "description": AddedColumn(column_type=str, not_null=True, default=""),
+    "metadata_version": AddedColumn(column_type=int, not_null=True, default=0),
+}
+
+
+def _apply_authors_and_description_migration(db: "Database") -> None:
+    """Let a book have several authors and a description.
+
+    The one author each book has is carried over, so searches keep finding it.
+    ``metadata_version`` starts at 0, which makes the next index run read every
+    book again for the metadata this version adds.
+    """
+    # Dropped first: the triggers index the author from another table, and must
+    # not run for the update below. The schema repair recreates the index.
+    _drop_fts(db)
+    db.execute("ALTER TABLE books ADD COLUMN author TEXT NOT NULL DEFAULT ''")
+    db.execute("ALTER TABLE books ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+    db.execute("ALTER TABLE books ADD COLUMN metadata_version INTEGER NOT NULL DEFAULT 0")
+    _ensure_authors_and_description_schema(db)
+    if "authors" not in db.table_names():
+        return
+    db.execute(
+        """
+        UPDATE books
+        SET author = coalesce((SELECT name FROM authors WHERE id = books.author_id), '')
+        """
+    )
+    db.execute(
+        """
+        INSERT INTO book_authors (book_id, position, author_id)
+        SELECT id, 0, author_id FROM books WHERE author <> ''
+        """
+    )
+
+
+def _ensure_authors_and_description_schema(db: "Database") -> None:
+    """Create the table linking each book to its authors, in order."""
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS book_authors (
+            book_id INTEGER NOT NULL REFERENCES books(id),
+            position INTEGER NOT NULL,
+            author_id INTEGER NOT NULL REFERENCES authors(id),
+            role TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (book_id, position)
+        )
+        """
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS idx_book_authors_author_id ON book_authors (author_id)")
+
+
+_AUTHORS_AND_DESCRIPTION_MIGRATION = Migration(
+    target=4,
+    description="store every author and the description",
+    apply=_apply_authors_and_description_migration,
+    adds={"books": _AUTHORS_AND_DESCRIPTION_COLUMNS},
+    ensure_schema=_ensure_authors_and_description_schema,
+    rebuilds_search=True,
+)
+
+_MIGRATIONS = (
+    _FILE_STATS_MIGRATION,
+    _FINGERPRINT_MIGRATION,
+    _AUTHORS_AND_DESCRIPTION_MIGRATION,
+)
 _BOOKS_COLUMNS.update(
     {
         "file_size": int,
@@ -1053,6 +1144,9 @@ _BOOKS_COLUMNS.update(
         "content_hash": str,
         "indexed_at": str,
         "fingerprint": str,
+        "author": str,
+        "description": str,
+        "metadata_version": int,
     }
 )
 _validate_migrations()

@@ -86,6 +86,27 @@ def _saved_file_facts(db: sqlite_utils.Database) -> dict[str, FileStats]:
     }
 
 
+def _outdated_paths(db: sqlite_utils.Database) -> set[str]:
+    """Return the paths of books whose metadata an older version extracted.
+
+    A database that a real run would migrate first has no record of the
+    version, and holds only older metadata.
+    """
+    from ebdx.extractor import METADATA_VERSION
+
+    columns = db["books"].columns_dict
+    if "path" not in columns:
+        return set()  # not a layout with books that can be matched to files
+    if "metadata_version" not in columns:
+        return {path for (path,) in db.execute("SELECT path FROM books")}
+    return {
+        path
+        for (path,) in db.execute(
+            "SELECT path FROM books WHERE metadata_version < ?", [METADATA_VERSION]
+        )
+    }
+
+
 def _facts_match(saved: FileStats | None, current: FileStats) -> bool:
     """Whether a file's record already holds exactly these facts.
 
@@ -160,12 +181,15 @@ def _file_version(path: Path) -> tuple[int, int, int] | None:
     return found.st_size, found.st_mtime_ns, found.st_ino
 
 
-def _read_file(path: Path, saved_facts: dict[str, FileStats], *, full: bool) -> _Reading:
+def _read_file(
+    path: Path, saved_facts: dict[str, FileStats], outdated: Container[str], *, full: bool
+) -> _Reading:
     """Read one file's facts and, unless its record is current, its metadata.
 
     A file whose size and modification time match its record is taken as
     unchanged without being opened, unless ``full`` asks for its contents to
-    be checked too.
+    be checked too. The metadata of a path in ``outdated`` is read again
+    whatever its facts say.
 
     Runs on worker threads, so it must not touch the database, and it reports
     a file it cannot read rather than raising.
@@ -179,22 +203,30 @@ def _read_file(path: Path, saved_facts: dict[str, FileStats], *, full: bool) -> 
         saved = saved_facts.get(resolved)
         if not _can_compare(saved):
             saved = None
-        if saved is not None and not full and get_size_and_mtime(path) == saved[:2]:
+        refresh = resolved in outdated
+        if saved is not None and not full and not refresh and get_size_and_mtime(path) == saved[:2]:
             return _Reading(path, resolved, saved)
 
         version = _file_version(path)
         facts = get_file_stats(path, hash_contents=full)
-        metadata = None
         # A full run that could not read every byte has verified nothing.
         verified = not full or facts.content_hash is not None
         unchanged = saved is not None and verified and _same_contents(saved, facts)
-        if unchanged and facts.content_hash is None:
+        # A refresh reads a file that nothing says has changed: its size and
+        # date match, and so does its fingerprint if one was ever saved.
+        undisturbed = (
+            refresh
+            and saved is not None
+            and facts[:2] == saved[:2]
+            and saved.fingerprint in (None, facts.fingerprint)
+        )
+        if facts.content_hash is None and (unchanged or undisturbed):
             # Keep the last verified hash, for a later full run to check.
             facts = facts._replace(content_hash=saved.content_hash)
-        elif not unchanged:
-            metadata = extract_metadata(path)
 
-        if metadata is None and not unchanged:
+        extract = refresh or not unchanged
+        metadata = extract_metadata(path) if extract else None
+        if metadata is None and extract:
             problem = f"No metadata found for {path}"
         elif _file_version(path) != version:
             # Metadata and facts must describe the same file version. A change
@@ -245,11 +277,16 @@ class _BookWriter:
     """
 
     def __init__(
-        self, db: sqlite_utils.Database, stats: dict, saved_facts: dict[str, FileStats]
+        self,
+        db: sqlite_utils.Database,
+        stats: dict,
+        saved_facts: dict[str, FileStats],
+        outdated: set[str],
     ) -> None:
         self._db = db
         self._stats = stats
         self._saved_facts = saved_facts
+        self._outdated = outdated
         self._pending: dict[str, _Reading] = {}
         self._oldest = 0.0
         self.stored: set[str] = set()
@@ -287,6 +324,7 @@ class _BookWriter:
     def _write(self, batch: dict[str, _Reading]) -> None:
         """Store one batch, isolating each book's failure from the rest."""
         from ebdx.db import refresh_file_facts, save_book
+        from ebdx.extractor import METADATA_VERSION
 
         def store(resolved: str, book: _Reading) -> str:
             """Write one book and return the count it belongs to."""
@@ -303,6 +341,7 @@ class _BookWriter:
                     "content_hash": book.facts.content_hash,
                     "fingerprint": book.facts.fingerprint,
                     "indexed_at": _index_timestamp(),
+                    "metadata_version": METADATA_VERSION,
                 },
             )
             return "indexed" if saved.created else "updated"
@@ -341,6 +380,7 @@ class _BookWriter:
             # A second path resolving to this file (for example, a symlink)
             # sees the facts just written and can skip extraction too.
             self._saved_facts[resolved] = batch[resolved].facts
+            self._outdated.discard(resolved)
             self.stored.add(resolved)
 
 
@@ -398,9 +438,12 @@ def scan_and_index(
         return stats
 
     saved_facts = _saved_file_facts(db)
+    outdated = _outdated_paths(db)
 
-    writer = _BookWriter(db, stats, saved_facts)
-    readings = _read_files(epub_files, lambda path: _read_file(path, saved_facts, full=full), jobs)
+    writer = _BookWriter(db, stats, saved_facts, outdated)
+    readings = _read_files(
+        epub_files, lambda path: _read_file(path, saved_facts, outdated, full=full), jobs
+    )
     with (
         closing(readings),
         file_progress(epub_files, "Extracting metadata", enabled=show_progress) as tracked,
@@ -449,10 +492,11 @@ def plan_index(
     which case every readable EPUB is a would-be insert.
 
     Metadata is extracted only for files whose complete stored facts do not
-    match the current file. That keeps the predicted counts aligned with the
-    real incremental run while still reporting files that would fail during
-    extraction. It gets the same progress display -- see
-    :func:`scan_and_index` for what ``show_progress`` means.
+    match the current file, or whose metadata an older version extracted. That
+    keeps the predicted counts aligned with the real incremental run while
+    still reporting files that would fail during extraction. It gets the same
+    progress display -- see :func:`scan_and_index` for what ``show_progress``
+    means.
     """
     from ebdx.db import UnindexableDatabaseError, plan_mode
 
@@ -485,11 +529,15 @@ def plan_index(
     known_paths: set[str] = set()
     stored: set[str] = set()
     saved_facts: dict[str, FileStats] = {}
+    outdated: set[str] = set()
     if mode == "compare" and db is not None:
         known_paths = {row[0] for row in db.execute("SELECT path FROM books")}
         saved_facts = _saved_file_facts(db)
+        outdated = _outdated_paths(db)
 
-    readings = _read_files(epub_files, lambda path: _read_file(path, saved_facts, full=full), jobs)
+    readings = _read_files(
+        epub_files, lambda path: _read_file(path, saved_facts, outdated, full=full), jobs
+    )
     with (
         closing(readings),
         file_progress(epub_files, "Extracting metadata", enabled=show_progress) as tracked,
@@ -508,5 +556,6 @@ def plan_index(
                 known_paths.add(reading.resolved)
                 stored.add(reading.resolved)
                 saved_facts[reading.resolved] = reading.facts
+                outdated.discard(reading.resolved)
 
     return stats

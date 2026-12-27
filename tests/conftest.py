@@ -34,6 +34,8 @@ def _write_epub(
     publisher: str,
     language: str,
     subjects: Sequence[str | None],
+    co_authors: Sequence[str],
+    description: str,
 ) -> Path:
     """Build a small valid EPUB at ``path`` and return it."""
     book = epub.EpubBook()
@@ -43,6 +45,10 @@ def _write_epub(
         book.set_language(language)
     if author:
         book.add_author(author)
+    for name in co_authors:
+        book.add_metadata("DC", "creator", name)
+    if description:
+        book.add_metadata("DC", "description", description)
     if publisher:
         book.add_metadata("DC", "publisher", publisher)
     for subject in subjects:
@@ -82,6 +88,8 @@ def make_epub(tmp_path: Path) -> EpubFactory:
         publisher: str = "",
         language: str = "en",
         subjects: Sequence[str | None] = (),
+        co_authors: Sequence[str] = (),
+        description: str = "",
     ) -> Path:
         return _write_epub(
             tmp_path / name,
@@ -90,6 +98,8 @@ def make_epub(tmp_path: Path) -> EpubFactory:
             publisher=publisher,
             language=language,
             subjects=subjects,
+            co_authors=co_authors,
+            description=description,
         )
 
     return factory
@@ -109,6 +119,21 @@ def make_corrupt_epub(tmp_path: Path) -> CorruptFactory:
         return path
 
     return factory
+
+
+def downgrade_database(db, version: int) -> None:
+    """Return a database to the layout of schema version 2 or 3, then close it."""
+    from ebdx.db import _drop_fts
+
+    _drop_fts(db)
+    db.execute("DROP TABLE book_authors")
+    added = ["author", "description", "metadata_version"]
+    if version < 3:
+        added.append("fingerprint")
+    for column in added:
+        db.execute(f"ALTER TABLE books DROP COLUMN {column}")
+    db.execute(f"PRAGMA user_version = {version}")
+    db.conn.close()
 
 
 class TerminalStringIO(io.StringIO):
