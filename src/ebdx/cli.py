@@ -632,6 +632,9 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
     words rather than syntax. Pass --fts (or --raw) to write an FTS5
     expression instead, with column filters, boolean operators and phrases.
 
+    The publisher is searched only when an expression names it, as in
+    publisher:reilly.
+
     Example:
 
     \b
@@ -639,6 +642,7 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
         ebdx search "Ender's Game"
         ebdx search "Asimov" --limit 10
         ebdx search --fts "title:Dune NOT series:Chronicles"
+        ebdx search --fts "publisher:reilly AND kubernetes"
     """
     from ebdx.db import InvalidQueryError, count_search_books, search_books, validate_query
 

@@ -3,8 +3,8 @@
 Index the metadata of an EPUB library into a SQLite database and search it full text.
 
 `ebdx` walks a directory of `.epub` files, reads the Dublin Core metadata out of each
-one, and stores it in SQLite with an FTS5 index over title, authors, series, tags, and
-description.
+one, and stores it in SQLite with an FTS5 index over title, authors, series, tags,
+description, and publisher.
 Books are identified by their contents, so copies of a file are one book, and re-running
 `index` after moving files updates books in place rather than piling up duplicates.
 
@@ -239,6 +239,7 @@ sqlite-utils-compatible schema output.
 A missing database is not created — run `ebdx index <directory>` first.
 `search` is the raw sqlite-utils FTS form and takes the content table, such as `books`;
 the top-level `ebdx search` remains the friendly literal-by-default command.
+It searches every indexed column, so unlike `ebdx search` it always matches the publisher.
 `analyze-tables` never saves its results.
 The unrelated sqlite-utils `memory` and `plugins` commands are intentionally not exposed
 here.
@@ -265,7 +266,8 @@ $ ebdx discover ~/books
 
 A query is **literal text**. Its words are searched for together across the indexed
 columns `title`, `author`, `series`, `tags`, and `description`, and a book matches when
-it carries all of them — in any column, adjacent or not:
+it carries all of them — in any column, adjacent or not.
+The publisher is searched only [when you name it](#searching-by-publisher).
 
 ```console
 $ ebdx search "Dune"
@@ -298,12 +300,15 @@ $ ebdx search -- "-Dune"
 
 Pass `--fts` (or `--raw`) to write
 [SQLite FTS5 syntax](https://www.sqlite.org/fts5.html#full_text_query_syntax) instead.
-The query reaches the engine exactly as typed:
+Nothing in the query is quoted or reinterpreted.
+The one addition is that an expression that does not name `publisher` is kept from
+[matching it](#searching-by-publisher).
 
 ```console
 $ ebdx search --fts "title:Dune"              # one column
 $ ebdx search --fts "{title author}:Herbert"  # several columns
 $ ebdx search --fts "description:desert"      # only the blurb
+$ ebdx search --fts "publisher:reilly"        # only the publisher
 $ ebdx search --fts "Dune OR Foundation"      # boolean
 $ ebdx search --fts "NEAR(Frank Herbert, 5)"  # proximity
 $ ebdx search --fts "Found*"                  # prefix
@@ -342,6 +347,33 @@ Why the default is literal: FTS5’s grammar claims `"`, `:`, `*`, `(`, `)`, `{`
 titles fail to parse as expressions.
 Guessing which of the two a user meant needs a copy of FTS5’s lexer, and a copy drifts.
 Asking is cheaper and cannot be wrong.
+
+#### Searching by publisher
+
+An expression that names the `publisher` column searches it, alone or with other terms:
+
+```console
+$ ebdx search --fts "publisher:reilly"
+$ ebdx search --fts "publisher:reilly AND kubernetes"
+$ ebdx search --fts 'publisher:"no starch" NOT title:python'
+```
+
+Punctuation separates words, so O'Reilly is indexed as `o` and `reilly`.
+`publisher:reilly` finds it with either kind of apostrophe, and with or without “Media” or
+“Inc.”, but `publisher:oreilly` does not.
+To use the whole name, put it in double quotes, because an apostrophe outside them is a syntax
+error:
+
+```console
+$ ebdx search --fts "publisher:\"O'Reilly\""
+```
+
+No other search matches the publisher: neither literal text, nor an expression that does not
+name it.
+A word such as `press` would otherwise return every book of some publishers.
+In an expression that does name it, a word without a column of its own is searched for in every
+column, the publisher included.
+To avoid that, name a column for it too, as in `publisher:reilly AND title:press`.
 
 #### Books with several files
 
