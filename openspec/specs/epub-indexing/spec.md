@@ -134,8 +134,8 @@ A completed run SHALL remove any book that no longer has a location.
 
 #### Scenario: Edited book is refreshed
 
-- **WHEN** an EPUB’s content changes on disk along with its size or modification time, and `index` is
-  run again
+- **WHEN** an EPUB’s content changes on disk to that of no stored book, along with its size or
+  modification time, and `index` is run again
 - **THEN** the file is refreshed rather than skipped, and keeps its existing record if that
   record has no other location
 
