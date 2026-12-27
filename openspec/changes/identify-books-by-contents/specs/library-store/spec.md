@@ -167,6 +167,53 @@ hash, and fingerprint of one of a book's locations while leaving the book's meta
 - **WHEN** a stored EPUB's modification time has changed but its contents have not
 - **THEN** its location holds the new modification time and its book is unchanged
 
+### Requirement: Incompatible existing databases are rebuilt, not silently misread
+
+The store SHALL record a schema version in the database file. When it opens a database whose schema predates path-keyed book identity, it SHALL rebuild the schema from scratch rather than operate against the older layout. A database at an earlier version that postdates path-keyed identity SHALL be migrated in place rather than rebuilt. A database recorded at a version newer than the store knows SHALL be left untouched.
+
+#### Scenario: Pre-path database is rebuilt
+
+- **WHEN** a database written by an earlier version, whose book records have no path, is opened
+- **THEN** the schema is recreated at the current version and the tool proceeds without error
+
+#### Scenario: Current database is left intact
+
+- **WHEN** a database already at the current schema version is opened
+- **THEN** no table is dropped and all existing records remain
+
+#### Scenario: A migratable database is not rebuilt
+
+- **WHEN** a database at an earlier version that postdates path-keyed identity is opened
+- **THEN** it is migrated in place and none of its book or author records is discarded, except
+  that records of identical files are merged as described under "Records of identical files
+  are merged on upgrade"
+
+#### Scenario: A newer database is left alone
+
+- **WHEN** a database recorded at a version newer than the store knows is opened
+- **THEN** no table is dropped, created, or altered and the recorded version is unchanged
+
+### Requirement: File facts migrate without discarding history
+
+When upgrading a database written before file facts existed, the store SHALL migrate it
+in place using the established atomic migration mechanism. The migration SHALL add
+nullable columns without a non-constant SQLite default; existing values in every
+pre-existing book and author record SHALL be retained. Such a database holds no
+fingerprints, so the upgrade SHALL NOT merge any of its records.
+
+#### Scenario: A legacy database opens successfully
+
+- **WHEN** a database written before file facts existed is opened
+- **THEN** it reaches the current schema version with all pre-existing book and author
+  rows intact, each book has its path as its only location, and the new file-fact fields
+  are `NULL`
+
+#### Scenario: Legacy timestamp history remains unknown
+
+- **WHEN** a book row existed before `indexed_at` was introduced
+- **THEN** its `indexed_at` is `NULL` until that book is successfully written by a later
+  index run
+
 ## ADDED Requirements
 
 ### Requirement: A book is identified by its contents
