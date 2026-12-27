@@ -130,12 +130,18 @@ def stored_files(db) -> list[dict]:
 
 
 def downgrade_database(db, version: int) -> None:
-    """Return a database to the layout of schema version 2, 3, or 4, then close it.
+    """Return a database to the layout of schema versions 2 to 5, then close it.
 
-    Those layouts have one record for each file, so a book with several files
+    Those before 5 have one record for each file, so a book with several files
     becomes several records.
     """
     from ebdx.db import _drop_fts
+
+    if version == 5:
+        db.execute("ALTER TABLE book_files DROP COLUMN missing_since")
+        db.execute("PRAGMA user_version = 5")
+        db.conn.close()
+        return
 
     _drop_fts(db)
     facts = ("file_size", "file_mtime", "content_hash", "fingerprint")
@@ -146,6 +152,7 @@ def downgrade_database(db, version: int) -> None:
     seen = set()
     for file in list(db["book_files"].rows_where(order_by="path")):
         book_id = file.pop("book_id")
+        del file["missing_since"]
         if book_id in seen:
             copy = {**db["books"].get(book_id), **file}
             del copy["id"]

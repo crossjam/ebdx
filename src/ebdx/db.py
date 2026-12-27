@@ -115,6 +115,7 @@ _BOOK_FILES_COLUMNS: dict[str, type] = {
     "file_mtime": str,
     "content_hash": str,
     "fingerprint": str,
+    "missing_since": str,
 }
 
 
@@ -504,7 +505,9 @@ def _missing_triggers(db: "Database") -> list[str]:
 
 
 def _expected_columns_at_version(version: int) -> dict[str, dict[str, type]]:
-    """Return the core tables' columns as defined by an on-disk version.
+    """Return the managed tables' columns as defined by an on-disk version.
+
+    A table that did not exist yet has none.
 
     Later steps are undone newest first, so a column that one step added and
     another removed is present only between the two.
@@ -512,6 +515,7 @@ def _expected_columns_at_version(version: int) -> dict[str, dict[str, type]]:
     expected: dict[str, dict[str, type]] = {
         "books": dict(_BOOKS_COLUMNS),
         "authors": dict(_AUTHORS_COLUMNS),
+        "book_files": dict(_BOOK_FILES_COLUMNS),
     }
     for migration in reversed(_MIGRATIONS):
         if migration.target <= version:
@@ -536,10 +540,7 @@ def _missing_schema_columns(db: "Database", version: int | None = None) -> dict[
     if version is None:
         version = db.execute("PRAGMA user_version").fetchone()[0]
     missing = {}
-    layout = _expected_columns_at_version(version)
-    if version >= _BOOK_FILES_VERSION:
-        layout["book_files"] = _BOOK_FILES_COLUMNS
-    for table, expected in layout.items():
+    for table, expected in _expected_columns_at_version(version).items():
         if table not in db.table_names():
             continue
         present = set(db[table].columns_dict)
@@ -1012,6 +1013,27 @@ def save_file(
             db.execute("DELETE FROM book_files WHERE path = ? AND book_id = ?", [gone, book_id])
 
 
+def mark_missing_files(
+    db: "Database", missing: Iterable[str], returned: Iterable[str], when: str
+) -> tuple[int, int]:
+    """Mark files as missing since ``when``, and clear the marks of others.
+
+    A file already marked keeps the time it was first found missing. Returns
+    how many files were marked and how many were cleared.
+    """
+    with db.atomic():
+        marked = db.conn.executemany(
+            "UPDATE book_files SET missing_since = ? WHERE path = ? AND missing_since IS NULL",
+            [(when, path) for path in missing],
+        ).rowcount
+        cleared = db.conn.executemany(
+            "UPDATE book_files SET missing_since = NULL "
+            "WHERE path = ? AND missing_since IS NOT NULL",
+            [(path,) for path in returned],
+        ).rowcount
+    return max(marked, 0), max(cleared, 0)  # -1 when there was nothing to do
+
+
 def remove_books_without_files(db: "Database") -> int:
     """Delete books that no file holds any longer, and return how many."""
     unused = "SELECT id FROM books WHERE id NOT IN (SELECT book_id FROM book_files)"
@@ -1035,7 +1057,9 @@ def search_books(
 
     Returns:
         List of book dictionaries matching the query. Each book appears once,
-        with every file that holds it in ``paths`` and the first in ``path``.
+        with every file that holds it in ``paths``, those marked as missing in
+        ``missing_paths``, and the first of the others in ``path``. A book is
+        ``missing`` if every file is, and ``path`` is then the first of all.
 
     Raises:
         InvalidQueryError: under ``fts`` only, when FTS5 cannot parse ``query``.
@@ -1062,10 +1086,14 @@ def search_books(
     if not query:
         return []
 
+    # A dry run may search a database from before files could be marked.
+    marked = "missing_since" in db["book_files"].columns_dict
+    missing = "missing_since IS NOT NULL" if marked else "0"
     results = db.execute(
-        """
+        f"""
         SELECT b.id, b.title, b.author, b.series, b.series_index, b.description,
-               (SELECT json_group_array(path) FROM book_files WHERE book_id = b.id)
+               (SELECT json_group_array(json_array(path, {missing}))
+                FROM book_files WHERE book_id = b.id)
         FROM books_fts
         JOIN books b ON books_fts.rowid = b.id
         WHERE books_fts MATCH ? AND b.id IN (SELECT book_id FROM book_files)
@@ -1077,17 +1105,20 @@ def search_books(
 
     books = []
     for row in results:
-        paths = sorted(json.loads(row[6]))
+        files = sorted(json.loads(row[6]))
+        present = [path for path, is_missing in files if not is_missing]
         books.append(
             {
                 "id": row[0],
-                "path": paths[0],
+                "path": present[0] if present else files[0][0],
                 "title": row[1],
                 "author": row[2],
                 "series": row[3],
                 "series_index": row[4],
                 "description": row[5],
-                "paths": paths,
+                "paths": [path for path, _ in files],
+                "missing": not present,
+                "missing_paths": [path for path, is_missing in files if is_missing],
             }
         )
 
@@ -1297,10 +1328,35 @@ _BOOK_FILES_MIGRATION = Migration(
     target=_BOOK_FILES_VERSION,
     description="identify books by their contents, merging the records of identical files",
     apply=_apply_book_files_migration,
-    adds={},
+    adds={
+        "book_files": {
+            **_MOVED_TO_BOOK_FILES,
+            "book_id": AddedColumn(column_type=int, not_null=True),
+        }
+    },
     ensure_schema=_ensure_book_files_schema,
     rebuilds_search=True,
     removes={"books": _MOVED_TO_BOOK_FILES},
+)
+
+
+# Missing files migration.
+def _ensure_missing_since_schema(db: "Database") -> None:
+    """Add the time since when each file has been missing, if it is not there.
+
+    New databases need it as well, because the step that creates the table
+    describes it as it was then.
+    """
+    if "missing_since" not in db["book_files"].columns_dict:
+        db.execute("ALTER TABLE book_files ADD COLUMN missing_since TEXT")
+
+
+_MISSING_FILES_MIGRATION = Migration(
+    target=6,
+    description="record which files are missing",
+    apply=_ensure_missing_since_schema,
+    adds={"book_files": {"missing_since": AddedColumn(column_type=str)}},
+    ensure_schema=_ensure_missing_since_schema,
 )
 
 _MIGRATIONS = (
@@ -1308,6 +1364,7 @@ _MIGRATIONS = (
     _FINGERPRINT_MIGRATION,
     _AUTHORS_AND_DESCRIPTION_MIGRATION,
     _BOOK_FILES_MIGRATION,
+    _MISSING_FILES_MIGRATION,
 )
 _BOOKS_COLUMNS.update(
     {

@@ -68,6 +68,7 @@ class KnownBooks:
 
     def __init__(self) -> None:
         self.facts: dict[str, FileStats] = {}
+        self.missing: set[str] = set()  # paths marked before this run
         self._book: dict[str, int] = {}  # by path
         self._paths: dict[int, tuple[str, ...]] = {}  # by book
         self._contents: dict[str, int] = {}  # book by fingerprint
@@ -89,6 +90,13 @@ class KnownBooks:
         tables = db.table_names()
         columns = db["books"].columns_dict if "books" in tables else {}
         if "book_files" in tables:
+            if "missing_since" in db["book_files"].columns_dict:
+                known.missing = {
+                    path
+                    for (path,) in db.execute(
+                        "SELECT path FROM book_files WHERE missing_since IS NOT NULL"
+                    )
+                }
             rows = db.execute(
                 "SELECT f.path, b.id, b.metadata_version, f.file_size, f.file_mtime, "
                 "f.content_hash, f.fingerprint "

@@ -1074,8 +1074,8 @@ def test_dry_run_index_predicts_migratable_layout_without_mutating_it(
     assert (
         f"apply migration to version {db_module.SCHEMA_VERSION}: add extra metadata" in dry.output
     )
-    assert "│ Would index  │     1 │" in dry.output
-    assert "│ Would update │     0 │" in dry.output
+    assert "│ Would index        │     1 │" in dry.output
+    assert "│ Would update       │     0 │" in dry.output
     assert (_fingerprint(db_path), db_path.stat().st_mtime_ns) == (before, before_mtime)
 
     from ebdx import extractor
@@ -1497,7 +1497,7 @@ def test_dry_run_index_shows_the_same_display(runner, tmp_path, make_epub, diagn
     # The label and the summary are untouched by the display.
     assert "DRY RUN" in result.stdout
     assert "Dry run complete" in result.stdout
-    assert "│ Would index  │     1 │" in result.stdout
+    assert "│ Would index        │     1 │" in result.stdout
     assert "\x1b" not in result.stdout
 
 
@@ -1580,7 +1580,7 @@ def test_search_finds_co_authors_and_descriptions(runner, tmp_path, make_epub, m
             assert "journeyman" not in result.output
             continue
         (record,) = _parse_records(result, fmt)
-        assert list(record)[-2:] == ["description", "paths"]
+        assert list(record)[-3:] == ["paths", "missing", "missing_paths"]
         assert record["author"] == "Andy Hunt, Dave Thomas"
         assert record["description"] == "From journeyman to master."
 
