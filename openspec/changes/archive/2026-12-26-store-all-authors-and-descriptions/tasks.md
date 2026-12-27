@@ -28,8 +28,9 @@
       runs; verify that an unchanged library is updated once and skipped on the next run, and
       that books outside the given root are left alone
 - [x] 3.2 Keep the saved content hash when a refreshed file's size and modification time
-      are unchanged and no hash was computed, and store the fingerprint; verify both after
-      refreshing a migrated book, and that a refresh under `--full` stores a differing hash
+      are unchanged, no saved fingerprint differs, and no hash was computed, and store the
+      fingerprint; verify both after refreshing a migrated book, that a differing fingerprint
+      clears the hash, and that a refresh under `--full` stores a differing hash
 - [x] 3.3 Verify that an interrupted refresh resumes with only the remaining books, and that
       a file that cannot be read keeps its existing row
 - [x] 3.4 Verify that a dry run against a version 3 database predicts the counts of the real
