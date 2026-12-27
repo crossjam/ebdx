@@ -300,7 +300,9 @@ $ ebdx search -- "-Dune"
 
 Pass `--fts` (or `--raw`) to write
 [SQLite FTS5 syntax](https://www.sqlite.org/fts5.html#full_text_query_syntax) instead.
-The engine reads the query exactly as typed:
+Nothing in the query is quoted or reinterpreted.
+The one addition is that an expression that does not name `publisher` is kept from
+[matching it](#searching-by-publisher).
 
 ```console
 $ ebdx search --fts "title:Dune"              # one column

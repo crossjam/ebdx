@@ -1108,8 +1108,9 @@ def search_books(
         raise ValueError("limit must be non-negative")
 
     # Settle the query before touching the real database, so the statement
-    # below can only fail for database reasons. The resolved form is what runs:
-    # literal text arrives here quoted term by term, an expression as written.
+    # below can only fail for database reasons. Literal text arrives here quoted
+    # term by term, an expression as written; either may then be limited to
+    # some columns.
     query = resolve_query(query, fts=fts)
 
     # A query holding no words resolves to the empty expression, which FTS5
