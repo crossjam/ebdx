@@ -409,7 +409,9 @@ The `index` command SHALL report the number of discovered files that were skippe
 because their contents were found to be unchanged: either their size and modification
 time matched the saved facts, or their fingerprint or content hash did.
 The result SHALL continue to distinguish newly indexed files, updated files, and
-failures from skipped files.
+failures from skipped files. A file SHALL be reported as newly indexed only if neither its
+path nor its contents were known, and a file found at a new path with known contents SHALL
+be reported as updated.
 
 #### Scenario: An unchanged second run reports skips
 
@@ -437,6 +439,13 @@ failures from skipped files.
   nor its content hash can be computed
 - **THEN** it is reported as indexed or updated rather than failed, and every later run
   refreshes it rather than reporting it as skipped
+
+#### Scenario: Moves and copies are predicted exactly
+
+- **WHEN** `index` is run with the dry-run option over a library in which some files have
+  moved and others are new copies of known books
+- **THEN** both are reported as updated, and all counts equal those of the equivalent real
+  run
 
 ### Requirement: The CLI provides read-only SQLite inspection commands
 

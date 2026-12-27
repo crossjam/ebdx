@@ -78,7 +78,7 @@ Extraction SHALL return the available metadata for a readable EPUB, and SHALL si
 ### Requirement: Indexing is idempotent over a library
 
 The `index` command SHALL walk the given root, resolve each EPUB path, and compare the
-file with its stored record. A record is comparable only if its saved size and
+file with the facts saved for that path. Such a record is comparable only if its saved size and
 modification time are non-null and it has a saved fingerprint or SHA-256 content hash.
 
 - If the size and modification time both match a comparable record, the file SHALL be
@@ -89,7 +89,12 @@ modification time are non-null and it has a saved fingerprint or SHA-256 content
 - If the contents match a comparable record, metadata extraction SHALL be skipped and
   any changed facts SHALL be saved. Content hashes SHALL decide when both are known;
   otherwise fingerprints SHALL.
-- Otherwise metadata SHALL be extracted and stored against the file's absolute path.
+- Otherwise, if the file's fingerprint is that of a stored book and its path is not yet a
+  location of that book, the path SHALL become one, and metadata extraction SHALL be skipped
+  if the book's metadata is current.
+- Otherwise metadata SHALL be extracted and stored in the book that has the file's
+  fingerprint. If there is none, it SHALL be stored in the file's existing book if the path is
+  that book's only location, and in a new book if not.
 
 A record SHALL note which version of the extracted metadata it holds. If that version is
 older than the one the tool now extracts, the file's metadata SHALL be extracted and stored
@@ -106,10 +111,13 @@ Before storing anything read from a file, indexing SHALL confirm that the file's
 modification time, and identity on disk are unchanged since before it was read. Running
 again over an unchanged library SHALL leave the number of stored books unchanged.
 
+A completed run SHALL remove any book that no longer has a location.
+
 #### Scenario: First run populates the library
 
 - **WHEN** `index` is run against a directory of readable EPUBs
-- **THEN** one book record exists per EPUB file
+- **THEN** one book record exists for each different EPUB, and every file is a location of its
+  book
 
 #### Scenario: Second run adds no duplicates
 
@@ -128,7 +136,8 @@ again over an unchanged library SHALL leave the number of stored books unchanged
 
 - **WHEN** an EPUB’s content changes on disk along with its size or modification time, and `index` is
   run again
-- **THEN** that file’s existing record is refreshed rather than skipped
+- **THEN** the file is refreshed rather than skipped, and keeps its existing record if that
+  record has no other location
 
 #### Scenario: A file that changes during extraction is deferred
 
@@ -186,10 +195,23 @@ again over an unchanged library SHALL leave the number of stored books unchanged
 - **THEN** it is counted as failed, its existing record is unchanged, and the next run tries
   it again
 
+#### Scenario: Two files swap names
+
+- **WHEN** two indexed EPUBs exchange paths and `index` is run again
+- **THEN** both books keep their identifiers and metadata, each with its new path as its
+  location
+
+#### Scenario: A file is replaced by a copy of another book
+
+- **WHEN** the only file of a book is overwritten with the contents of another stored book
+- **THEN** the path becomes a location of that other book, and the book that has no location
+  left is removed when the run completes
+
 ### Requirement: One bad file does not stop the run
 
 Indexing SHALL continue past any EPUB it cannot stat, read, hash, or store, and SHALL
 report per-run counts of files found, newly indexed, updated, skipped, and failed. A file
+is newly indexed only if neither its path nor its contents were known. A file
 is counted as failed only when the current run writes nothing for it, even if an earlier
 run's row for it is retained; a file written without the facts needed to
 compare it is counted as indexed or updated and is ineligible for later skips.
@@ -302,3 +324,39 @@ be kept in a description that contains no HTML.
 
 - **WHEN** a plain-text description contains `std::vector<int>`
 - **THEN** it is returned unchanged
+
+### Requirement: Moved files keep their book
+
+When the contents of a stored book are found at a new path, indexing SHALL add that path to
+the book, and SHALL remove those of the book's other locations at which no file exists. It
+SHALL NOT remove a location that exists or that cannot be examined. If exactly one location
+is removed, its saved content hash SHALL be kept for the new one unless the run computed one.
+
+#### Scenario: A library is moved
+
+- **WHEN** an indexed library is moved to another directory and indexed there, whether or not
+  the database was moved too
+- **THEN** the number of books and their identifiers are unchanged, every file is reported as
+  updated, each book's locations are its new paths, and the next run skips every file
+
+#### Scenario: A file is renamed
+
+- **WHEN** one indexed file is renamed and its library is indexed again
+- **THEN** no book is added, and its book's location is the new path
+
+#### Scenario: A copy is added
+
+- **WHEN** an indexed file is copied to a second path and the library is indexed again
+- **THEN** no book is added, the copy is reported as updated, and the book has both locations
+
+#### Scenario: A location cannot be examined
+
+- **WHEN** a book is found at a new path and an error other than the file's absence prevents
+  checking its old one
+- **THEN** both locations are kept
+
+#### Scenario: A moved file was damaged
+
+- **WHEN** a book whose content hash was saved is moved, its data is damaged without changing
+  its zip directory, and it is indexed at its new path and then again with full verification
+- **THEN** the full run detects the change

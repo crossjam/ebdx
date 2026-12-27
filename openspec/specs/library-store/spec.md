@@ -19,30 +19,6 @@ The store SHALL retain all previously written books and authors when a database 
 - **WHEN** the same database file is opened repeatedly without any write in between
 - **THEN** the set of stored books and authors is unchanged after each open
 
-### Requirement: A book is identified by its file path
-
-Every book record SHALL carry the absolute filesystem path of the EPUB it was extracted from. The store SHALL reject a book with no path, and SHALL hold at most one record per path.
-
-#### Scenario: Path is recorded
-
-- **WHEN** a book is saved from an EPUB at a given absolute path
-- **THEN** the stored record's path field equals that absolute path
-
-#### Scenario: Saving the same path twice updates in place
-
-- **WHEN** a book is saved for a path that already has a record
-- **THEN** the existing record is updated with the new metadata, its identifier is unchanged, and the total number of book records does not increase
-
-#### Scenario: Distinct paths are distinct books
-
-- **WHEN** two EPUBs at different paths carry identical title and author metadata
-- **THEN** the store holds two separate book records
-
-#### Scenario: A book without a path is rejected
-
-- **WHEN** a caller attempts to save a book with an empty or absent path
-- **THEN** the store raises an error and writes no record
-
 ### Requirement: Authors are stored once and reused
 
 The store SHALL keep one author record per distinct author name and SHALL link each book to the record of each of its authors, in order and with the author's
@@ -104,7 +80,9 @@ The store SHALL record a schema version in the database file. When it opens a da
 #### Scenario: A migratable database is not rebuilt
 
 - **WHEN** a database at an earlier version that postdates path-keyed identity is opened
-- **THEN** it is migrated in place and none of its book or author records is discarded
+- **THEN** it is migrated in place and none of its book or author records is discarded, except
+  that records of identical files are merged as described under "Records of identical files
+  are merged on upgrade"
 
 #### Scenario: A newer database is left alone
 
@@ -153,15 +131,16 @@ is refused by the database engine rather than by convention alone.
 
 ### Requirement: Book records retain file facts from successful index writes
 
-The store SHALL retain nullable `file_size`, `file_mtime`, `content_hash`,
-`fingerprint`, and `indexed_at` fields with every book record. `file_size` SHALL be the file size in bytes,
+The store SHALL retain nullable `file_size`, `file_mtime`, `content_hash`, and
+`fingerprint` fields with every location of a book, and a nullable `indexed_at` with every
+book record. `file_size` SHALL be the file size in bytes,
 `file_mtime` and `indexed_at` SHALL be ISO-8601 UTC timestamps, and `content_hash` SHALL
 be a lowercase hexadecimal SHA-256 digest of the file when full verification computed
 one. It SHALL be kept while the file's fingerprint is unchanged and cleared when a
 changed file is stored without a new digest. `fingerprint` SHALL identify the file's zip
 central directory and length. `indexed_at` SHALL identify
-the successful write that recorded the metadata and file facts, not a later scan that
-skipped the file.
+the successful write that recorded the metadata, not a later scan that
+skipped the file or recorded another location.
 
 The store SHALL write `indexed_at` explicitly in application code. It SHALL NOT rely on
 a SQLite `ALTER TABLE ... ADD COLUMN` default expression for that value.
@@ -169,12 +148,13 @@ a SQLite `ALTER TABLE ... ADD COLUMN` default expression for that value.
 #### Scenario: A newly indexed book records its file facts
 
 - **WHEN** a readable EPUB is indexed successfully
-- **THEN** its book record contains its size, UTC modification time, fingerprint, and
-  the UTC time of that write
+- **THEN** its location holds its size, UTC modification time, and fingerprint, and its book
+  record the UTC time of that write
 
 #### Scenario: A changed book refreshes its facts and write time
 
-- **WHEN** a stored EPUB has changed and is indexed successfully again
+- **WHEN** a stored EPUB that is its book's only location has changed and is indexed
+  successfully again
 - **THEN** its existing record is updated with the newly observed file facts and a later
   `indexed_at` value, without creating another book record
 
@@ -187,26 +167,33 @@ a SQLite `ALTER TABLE ... ADD COLUMN` default expression for that value.
 
 - **WHEN** metadata and other file facts can be saved but computing the content hash is
   not available
-- **THEN** the record may retain `NULL` for `content_hash` without inventing a digest
+- **THEN** the location may retain `NULL` for `content_hash` without inventing a digest
 
 #### Scenario: A changed book loses its old hash
 
 - **WHEN** a book with a saved content hash changes and is indexed without full
   verification
-- **THEN** its `content_hash` is `NULL`
+- **THEN** its location's `content_hash` is `NULL`
+
+#### Scenario: Copies keep their own facts
+
+- **WHEN** two copies of a book have different modification times
+- **THEN** each location holds its own
 
 ### Requirement: File facts migrate without discarding history
 
 When upgrading a database written before file facts existed, the store SHALL migrate it
 in place using the established atomic migration mechanism. The migration SHALL add
 nullable columns without a non-constant SQLite default; existing values in every
-pre-existing book and author record SHALL be retained.
+pre-existing book and author record SHALL be retained. Such a database holds no
+fingerprints, so the upgrade SHALL NOT merge any of its records.
 
 #### Scenario: A legacy database opens successfully
 
-- **WHEN** a database at the immediately preceding migratable version is opened
+- **WHEN** a database written before file facts existed is opened
 - **THEN** it reaches the current schema version with all pre-existing book and author
-  rows intact, and its new file-fact fields are `NULL`
+  rows intact, each book has its path as its only location, and the new file-fact fields
+  are `NULL`
 
 #### Scenario: Legacy timestamp history remains unknown
 
@@ -217,18 +204,18 @@ pre-existing book and author record SHALL be retained.
 ### Requirement: The scanner can retrieve saved file facts by path
 
 The scanner SHALL read the saved size, modification time, content hash, and
-fingerprint of every stored book in one query, keyed by absolute path, without modifying any row. The result
-SHALL distinguish a missing book record from one whose file-fact fields are unknown.
+fingerprint of every location in one query, keyed by absolute path, without modifying any row. The result
+SHALL distinguish an unknown path from one whose file-fact fields are unknown.
 
 #### Scenario: Saved facts are returned for a known path
 
-- **WHEN** the saved facts are read and a book's facts were saved
+- **WHEN** the saved facts are read and a file's facts were saved
 - **THEN** its absolute path maps to the stored size, modification time, content
   hash, and fingerprint, and the record is unchanged
 
 #### Scenario: An unindexed path has no saved facts
 
-- **WHEN** the saved facts are read and a path has no book record
+- **WHEN** the saved facts are read and a path is not a location of any book
 - **THEN** that path is absent from the result, while a legacy record is present with
   `NULL` facts
 
@@ -237,9 +224,12 @@ SHALL distinguish a missing book record from one whose file-fact fields are unkn
 When the store opens a database recorded at an earlier schema version that it knows how to
 migrate from, it SHALL bring the database to the current version by applying, in order, each
 migration step between the recorded version and the current one. Migration SHALL keep every
-stored book and author record, with its identifier and field values unchanged. A field that a
+stored book and author record, with its identifier and field values unchanged, except that
+records of identical files SHALL be merged as described under "Records of identical files are
+merged on upgrade". A field that a
 step adds SHALL hold a value derived from data the store already has, or otherwise the empty value
-that extraction would give a book lacking that metadata, until the book is next indexed.
+that extraction would give a book lacking that metadata, until the book is next indexed. A
+field that a step moves to another table SHALL keep its value there.
 
 Each step SHALL be atomic: its changes and the advance of the recorded version to that
 step's target SHALL take effect together or not at all. A step that fails SHALL leave the
@@ -248,7 +238,8 @@ later open SHALL resume from there.
 
 #### Scenario: Rows and identifiers survive a migration
 
-- **WHEN** a database holding books at an earlier, migratable version is opened
+- **WHEN** a database holding books at an earlier, migratable version is opened, and no two
+  of them have the same fingerprint
 - **THEN** the recorded version is the current one, every previously stored book and author
   is present with the same identifier and field values, and no book record was added or
   removed
@@ -317,13 +308,14 @@ later open SHALL resume from there.
 
 ### Requirement: File facts can be refreshed without rewriting a book
 
-The store SHALL be able to replace a book's saved size, modification time, content
-hash, and fingerprint while leaving its metadata and `indexed_at` unchanged.
+The store SHALL be able to replace the saved size, modification time, content
+hash, and fingerprint of one of a book's locations while leaving the book's metadata and
+`indexed_at` unchanged.
 
 #### Scenario: A touched file
 
 - **WHEN** a stored EPUB's modification time has changed but its contents have not
-- **THEN** its record holds the new modification time and is otherwise unchanged
+- **THEN** its location holds the new modification time and its book is unchanged
 
 ### Requirement: Fingerprints are added without losing saved facts
 
@@ -346,3 +338,61 @@ first and only author until the book is next indexed.
 
 - **WHEN** such a database is upgraded and searched before the library is indexed again
 - **THEN** each book is still found by, and shown with, the author it had
+
+### Requirement: A book is identified by its contents
+
+The store SHALL hold one book record for all files that share a fingerprint, and SHALL
+record the absolute path of each of those files as a location of that book. A path SHALL be
+a location of at most one book. A file without a fingerprint SHALL have a book record of its
+own. The store SHALL reject a book with no path.
+
+#### Scenario: Path is recorded
+
+- **WHEN** a book is saved from an EPUB at a given absolute path
+- **THEN** that absolute path is one of the book's locations
+
+#### Scenario: Saving the same path twice updates in place
+
+- **WHEN** a book is saved for a path that is the only location of a stored book
+- **THEN** the existing record is updated with the new metadata, its identifier is unchanged, and the total number of book records does not increase
+
+#### Scenario: Identical files are one book
+
+- **WHEN** two byte-identical EPUBs at different paths are saved
+- **THEN** the store holds one book record with both paths as locations
+
+#### Scenario: Different files are distinct books
+
+- **WHEN** two EPUBs with different contents carry identical title and author metadata
+- **THEN** the store holds two separate book records
+
+#### Scenario: One of several copies changes
+
+- **WHEN** a file is saved with new contents and its book has another location
+- **THEN** the file becomes a location of a book with its new contents, and the earlier book
+  keeps its metadata and its other location
+
+#### Scenario: A book without a path is rejected
+
+- **WHEN** a caller attempts to save a book with an empty or absent path
+- **THEN** the store raises an error and writes no record
+
+### Requirement: Records of identical files are merged on upgrade
+
+Upgrading a database that identifies books by path SHALL merge the records that share a
+fingerprint into one, without reading any EPUB. The record with the newest metadata version
+SHALL be kept, or the one with the lowest identifier among equals, and the path and file
+facts of every merged record SHALL become a location of it. Records without a fingerprint
+SHALL NOT be merged.
+
+#### Scenario: Duplicates are merged
+
+- **WHEN** a database holds three records with one fingerprint and is upgraded
+- **THEN** one record remains, it has three locations, each with the facts it had, and a
+  search that matches the book returns it once
+
+#### Scenario: An upgraded library is still current
+
+- **WHEN** a database whose metadata is current is upgraded and its unchanged library is
+  indexed again
+- **THEN** every file is skipped without being opened
