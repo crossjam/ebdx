@@ -366,6 +366,9 @@ def _ensure_schema(db: "Database") -> None:
             db, target_version=SCHEMA_VERSION if needs_version_stamp else None
         )
 
+    if not _passage_fts_is_intact(db):
+        _repair_passage_fts_atomically(db)
+
 
 def _create_schema_and_stamp_atomically(db: "Database") -> None:
     """Create a fresh or incomplete schema and its version stamp atomically."""
@@ -892,6 +895,81 @@ def _create_schema(db: "Database") -> None:
         migration.ensure_schema(db)
 
 
+_PASSAGE_FTS_TRIGGERS = ("passages_ai", "passages_ad", "passages_au")
+
+
+def _passage_fts_is_intact(db: "Database") -> bool:
+    """Whether the passage FTS5 table and its maintenance triggers exist."""
+    table = db.execute("SELECT sql FROM sqlite_master WHERE name = 'passages_fts'").fetchone()
+    if not table or "using fts5" not in (table[0] or "").lower():
+        return False
+    triggers = {
+        row[0]
+        for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?)",
+            _PASSAGE_FTS_TRIGGERS,
+        )
+    }
+    return triggers == set(_PASSAGE_FTS_TRIGGERS)
+
+
+def _repair_passage_fts_atomically(db: "Database") -> None:
+    """Recreate passage FTS5 and refill it from stored passages."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        for trigger in _PASSAGE_FTS_TRIGGERS:
+            db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        if "passages_fts" in db.table_names():
+            db.execute("DROP TABLE passages_fts")
+        _create_passage_fts(db)
+        _create_passage_fts_triggers(db)
+        db.execute("INSERT INTO passages_fts(passages_fts) VALUES ('rebuild')")
+        db.execute("COMMIT")
+    except BaseException:
+        if db.conn.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+def _create_passage_fts(db: "Database") -> None:
+    db.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
+            text, chapter_title, content='passages', content_rowid='id'
+        )
+        """
+    )
+
+
+def _create_passage_fts_triggers(db: "Database") -> None:
+    db.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS passages_ai AFTER INSERT ON passages BEGIN
+            INSERT INTO passages_fts(rowid, text, chapter_title)
+            VALUES (new.id, new.text, new.chapter_title);
+        END
+        """
+    )
+    db.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS passages_ad AFTER DELETE ON passages BEGIN
+            INSERT INTO passages_fts(passages_fts, rowid, text, chapter_title)
+            VALUES ('delete', old.id, old.text, old.chapter_title);
+        END
+        """
+    )
+    db.execute(
+        """
+        CREATE TRIGGER IF NOT EXISTS passages_au AFTER UPDATE ON passages BEGIN
+            INSERT INTO passages_fts(passages_fts, rowid, text, chapter_title)
+            VALUES ('delete', old.id, old.text, old.chapter_title);
+            INSERT INTO passages_fts(rowid, text, chapter_title)
+            VALUES (new.id, new.text, new.chapter_title);
+        END
+        """
+    )
+
+
 class SavedBook(NamedTuple):
     """Outcome of :func:`save_book`."""
 
@@ -1073,6 +1151,17 @@ def remove_books_without_files(db: "Database") -> int:
     if db.execute(f"{unused} LIMIT 1").fetchone() is None:
         return 0  # without taking a write lock
     with db.atomic():
+        if "passage_vectors" in db.table_names():
+            db.execute(
+                "DELETE FROM passage_vectors WHERE passage_id IN "
+                f"(SELECT id FROM passages WHERE book_id IN ({unused}))"
+            )
+        db.execute(
+            "DELETE FROM passage_embeddings WHERE passage_id IN "
+            f"(SELECT id FROM passages WHERE book_id IN ({unused}))"
+        )
+        db.execute(f"DELETE FROM passages WHERE book_id IN ({unused})")
+        db.execute(f"DELETE FROM passage_state WHERE book_id IN ({unused})")
         db.execute(f"DELETE FROM book_authors WHERE book_id IN ({unused})")
         return db.execute(f"DELETE FROM books WHERE id IN ({unused})").rowcount
 
@@ -1410,6 +1499,78 @@ _PUBLISHER_SEARCH_MIGRATION = Migration(
     rebuilds_search=True,
 )
 
+
+def _ensure_passage_search_schema(db: "Database") -> None:
+    """Create passage text, profile, and embedding state tables."""
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS passage_state (
+            book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+            extraction_version INTEGER NOT NULL,
+            chunker_version INTEGER NOT NULL,
+            chunk_settings_fingerprint TEXT NOT NULL,
+            file_fingerprint TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    state_columns = {row[1] for row in db.execute("PRAGMA table_info(passage_state)")}
+    if "file_fingerprint" not in state_columns:
+        db.execute("ALTER TABLE passage_state ADD COLUMN file_fingerprint TEXT NOT NULL DEFAULT ''")
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS passages (
+            id INTEGER PRIMARY KEY,
+            book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            chapter_title TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL,
+            UNIQUE(book_id, position)
+        )
+        """
+    )
+    db.execute("CREATE INDEX IF NOT EXISTS idx_passages_book_id ON passages(book_id)")
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS embedding_profile (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            name TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            settings_json TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            dimensions INTEGER,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS passage_embeddings (
+            passage_id INTEGER NOT NULL REFERENCES passages(id) ON DELETE CASCADE,
+            profile_fingerprint TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('complete', 'failed')),
+            vector BLOB,
+            error TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (passage_id, profile_fingerprint),
+            CHECK ((status = 'complete' AND vector IS NOT NULL) OR
+                   (status = 'failed' AND vector IS NULL))
+        ) WITHOUT ROWID
+        """
+    )
+    _create_passage_fts(db)
+    _create_passage_fts_triggers(db)
+
+
+_PASSAGE_SEARCH_MIGRATION = Migration(
+    target=8,
+    description="add searchable EPUB passages and semantic indexing state",
+    apply=_ensure_passage_search_schema,
+    adds={},
+    ensure_schema=_ensure_passage_search_schema,
+)
+
 _MIGRATIONS = (
     _FILE_STATS_MIGRATION,
     _FINGERPRINT_MIGRATION,
@@ -1417,6 +1578,7 @@ _MIGRATIONS = (
     _BOOK_FILES_MIGRATION,
     _MISSING_FILES_MIGRATION,
     _PUBLISHER_SEARCH_MIGRATION,
+    _PASSAGE_SEARCH_MIGRATION,
 )
 _BOOKS_COLUMNS.update(
     {

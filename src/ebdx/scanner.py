@@ -406,6 +406,8 @@ def scan_and_index(
     show_progress: bool = False,
     jobs: int = 1,
     full: bool = False,
+    chunk_size_chars: int = 1200,
+    overlap_chars: int = 120,
 ) -> dict:
     """Scan a directory for EPUBs, extract metadata, and index into the database.
 
@@ -493,6 +495,16 @@ def scan_and_index(
 
     # Only now, when every file has been looked for and moves are settled.
     _mark_missing(db, stats, *_find_missing(root, known, found))
+    from ebdx.passage_store import index_passages
+
+    stats.update(
+        index_passages(
+            root,
+            db,
+            chunk_size_chars=chunk_size_chars,
+            overlap_chars=overlap_chars,
+        )
+    )
     _remove_unused_books(db)
     return stats
 
