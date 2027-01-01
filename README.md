@@ -173,6 +173,11 @@ The recommended local-oriented plugins are `llm-sentence-transformers` for local
 Face/Sentence Transformers models, `llm-ollama` for a locally running Ollama server,
 `llm-gguf` for a llama.cpp/GGUF path, and `llm-embed-onnx` for ONNX models.
 
+For Ollama, install the optional dependencies with `uv sync --extra ollama` (or install
+the `ollama` extra when installing ebdx with pip). This installs the `llm-ollama` plugin
+and its Ollama client dependency; the Ollama server and model still need to be provisioned
+separately.
+
 Offline semantic search depends on selecting a locally operated model or API. You can
 explicitly install/configure a hosted provider and select one of its models for an
 experiment; when you do, that provider receives passage and query text. The model ID in
