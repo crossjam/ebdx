@@ -60,6 +60,10 @@ cmd = "pytest -x"
 help = "Process markdown files with flowmark"
 cmd = "flowmark plans/*.md"
 
+[tool.poe.tasks."docs:cli"]
+help = "Regenerate CLI help snippets across docs/commands"
+cmd = "env PYTHONPATH=src COLUMNS=100 uv run cog -r docs/commands/*.md"
+
 # Combined QA - run all checks
 [tool.poe.tasks.qa]
 help = "Run all QA checks (lint, type, test)"
@@ -71,6 +75,10 @@ testpaths = ["tests"]
 python_files = "test_*.py"
 
 [project.optional-dependencies]
+ollama = [
+    "llm-ollama>=0.20.0",
+    "ollama>=0.6.5",
+]
 dev = [
     "ruff>=0.4",
     "pytest>=8.0",
@@ -78,6 +86,7 @@ dev = [
     "poethepoet>=0.26",
     "ty>=0.0.40",
     "flowmark-rs>=0.3",
+    "cogapp>=3.4.1",
 ]
 
 [dependency-groups]
@@ -88,6 +97,7 @@ dev = [
     "ty>=0.0.40",
     "flowmark-rs>=0.3",
     "pytest-cov>=4.0.0",
+    "cogapp>=3.4.1",
 ]
 
 [project.scripts]

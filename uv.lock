@@ -38,6 +38,15 @@ wheels = [
 ]
 
 [[package]]
+name = "certifi"
+version = "2026.11.20"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/51/33/4cd27639502f010084bcef7a2036391dd637439901341ce1a530f36f6e51/certifi-2026.11.20.tar.gz", hash = "sha256:af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e", size = 128901, upload-time = "2026-11-20T23:37:49.522Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl", hash = "sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f", size = 127913, upload-time = "2026-11-20T23:37:48.117Z" },
+]
+
+[[package]]
 name = "click"
 version = "8.4.1"
 source = { registry = "https://pypi.org/simple" }
@@ -59,6 +68,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/1d/ce/edb087fb53de63dad3b36408ca30368f438738098e668b78c87f93cd41df/click_default_group-1.2.4.tar.gz", hash = "sha256:eb3f3c99ec0d456ca6cd2a7f08f7d4e91771bef51b01bdd9580cc6450fe1251e", size = 3505, upload-time = "2023-08-04T07:54:58.425Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2c/1a/aff8bb287a4b1400f69e09a53bd65de96aa5cee5691925b38731c67fc695/click_default_group-1.2.4-py2.py3-none-any.whl", hash = "sha256:9b60486923720e7fc61731bdb32b617039aba820e22e1c88766b1125592eaa5f", size = 4123, upload-time = "2023-08-04T07:54:56.875Z" },
+]
+
+[[package]]
+name = "cogapp"
+version = "3.6.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e6/d0/27e6f75da2566cbd1de24def03e035b619a5ab4fc41e9a8dbfa6b5d4f5e0/cogapp-3.6.1.tar.gz", hash = "sha256:e32bc61abe21406bfc1be6559ba97cebcedf99f290742914bd0817b6e3d80bb1", size = 61955, upload-time = "2026-11-15T20:47:14.092Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b4/d8/a95786b38de4c53324b6fc2a3c09cc2c8fd683cdff28abcd47b0b2bcbeda/cogapp-3.6.1-py3-none-any.whl", hash = "sha256:34cf222288b43a1338298a7f5c293c744bf5a1e7ef5f278c0a5ee9bbda6a9b70", size = 32203, upload-time = "2026-11-15T20:47:12.996Z" },
 ]
 
 [[package]]
@@ -181,6 +199,7 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "cogapp" },
     { name = "flowmark-rs" },
     { name = "poethepoet" },
     { name = "pytest" },
@@ -188,9 +207,14 @@ dev = [
     { name = "ruff" },
     { name = "ty" },
 ]
+ollama = [
+    { name = "llm-ollama" },
+    { name = "ollama" },
+]
 
 [package.dev-dependencies]
 dev = [
+    { name = "cogapp" },
     { name = "flowmark-rs" },
     { name = "poethepoet" },
     { name = "pytest" },
@@ -203,10 +227,13 @@ dev = [
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12" },
     { name = "click", specifier = ">=8.1" },
+    { name = "cogapp", marker = "extra == 'dev'", specifier = ">=3.4.1" },
     { name = "ebooklib", specifier = ">=0.18" },
     { name = "flowmark-rs", marker = "extra == 'dev'", specifier = ">=0.3" },
     { name = "llm", specifier = ">=0.27" },
+    { name = "llm-ollama", marker = "extra == 'ollama'", specifier = ">=0.20.0" },
     { name = "loguru", specifier = ">=0.7" },
+    { name = "ollama", marker = "extra == 'ollama'", specifier = ">=0.6.5" },
     { name = "platformdirs", specifier = ">=4.0" },
     { name = "poethepoet", marker = "extra == 'dev'", specifier = ">=0.26" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
@@ -217,10 +244,11 @@ requires-dist = [
     { name = "sqlite-vec", specifier = ">=0.1.9,<0.2" },
     { name = "ty", marker = "extra == 'dev'", specifier = ">=0.0.40" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["ollama", "dev"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "cogapp", specifier = ">=3.4.1" },
     { name = "flowmark-rs", specifier = ">=0.3" },
     { name = "poethepoet", specifier = ">=0.26" },
     { name = "pytest", specifier = ">=8.0" },
@@ -265,6 +293,19 @@ wheels = [
 ]
 
 [[package]]
+name = "httpcore"
+version = "1.0.9"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "certifi" },
+    { name = "h11" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/06/94/82699a10bca87a5556c9c59b5963f2d039dbd239f25bc2a63907a05a14cb/httpcore-1.0.9.tar.gz", hash = "sha256:6e34463af53fd2ab5d807f399a9b45ea31c3dfa2276f15a2c3f00afff6e176e8", size = 85484, upload-time = "2025-04-24T22:06:22.219Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7e/f5/f66802a942d491edb555dd61e3a9961140fd64c90bce1eafd741609d334d/httpcore-1.0.9-py3-none-any.whl", hash = "sha256:2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55", size = 78784, upload-time = "2025-04-24T22:06:20.566Z" },
+]
+
+[[package]]
 name = "httpcore2"
 version = "2.18.4"
 source = { registry = "https://pypi.org/simple" }
@@ -275,6 +316,21 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ee/c4/98a56d2345696b70ce89f794e630dffbeb5629e2aa0387f6ee8974c52f0b/httpcore2-2.18.4.tar.gz", hash = "sha256:f8f285fb4c43aa6225502cedc15e12f0f92f1e1db336299f0e2992df9a925458", size = 73991, upload-time = "2026-12-28T18:10:07.439Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/86/b8/0cc4999437049af13d0e41c74d4ba1e5aa43bae7ae8f3cc0897b9bdd21fa/httpcore2-2.18.4-py3-none-any.whl", hash = "sha256:e9f94085143ae194800c2bc0278a4be9e313cab3924ee456471f3fd05145cc4e", size = 88157, upload-time = "2026-12-28T18:10:04.657Z" },
+]
+
+[[package]]
+name = "httpx"
+version = "0.29.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "certifi" },
+    { name = "httpcore" },
+    { name = "idna" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9a/d5/b4d2c4d397b7c0222635cd069098f232fb5cba31f6749e77b339e263b52c/httpx-0.29.0.tar.gz", hash = "sha256:700928ee6c1f4213795e67c47eba8f8553639069fea89199f71d654e38edc593", size = 141642, upload-time = "2026-11-26T15:58:37.028Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/82/c6/dddba524648da23345e446e6413530474e19e44122dba752d34ae7c4ae57/httpx-0.29.0-py3-none-any.whl", hash = "sha256:6734dcf742ced6e8018e45d3f9f7728975b6b3e1085a24f3e2c056069d858bd1", size = 73532, upload-time = "2026-11-26T15:58:35.703Z" },
 ]
 
 [[package]]
@@ -427,6 +483,20 @@ wheels = [
 ]
 
 [[package]]
+name = "llm-ollama"
+version = "0.20.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "llm" },
+    { name = "ollama" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/27/38/72b28b4143faa9fe175f72f6198a8009d485c10161f109182c70cc815bfd/llm_ollama-0.20.0.tar.gz", hash = "sha256:3293222ef0f2124c1ff76894569d7611a69b558086695c746d2aeb03c13cc40e", size = 30714, upload-time = "2026-11-13T16:57:47.106Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ba/d8/4a689e34bb2e3244810fd3eb05324d75f1462d4f9df5cfdb1a529b13e309/llm_ollama-0.20.0-py3-none-any.whl", hash = "sha256:14dbf3ba7d9ad582ae00ef42dcf7572d9ac1ba38f0034167e290826fff87fda5", size = 28449, upload-time = "2026-11-13T16:57:45.953Z" },
+]
+
+[[package]]
 name = "loguru"
 version = "0.7.3"
 source = { registry = "https://pypi.org/simple" }
@@ -520,6 +590,19 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/d6/54/cfe61301667036ec958cb99bd3efefba235e65cdeb9c84d24a8293ba1d90/mdurl-0.1.2.tar.gz", hash = "sha256:bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba", size = 8729, upload-time = "2022-08-14T12:40:10.846Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl", hash = "sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8", size = 9979, upload-time = "2022-08-14T12:40:09.779Z" },
+]
+
+[[package]]
+name = "ollama"
+version = "0.6.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2b/27/5be700d820dc5e429519777bb97102576042e1168ccd138c61774b7eb6d2/ollama-0.6.5.tar.gz", hash = "sha256:0d1eb35e5ed7ab98c87a08b2f9012abb491ce96cedfcc06ee3985f384d5284cd", size = 59995, upload-time = "2026-12-03T22:42:47.785Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/8a/5566abb4bd6c283be2c1bf10f9d2a82cca1634bb4a98461f7abef0b4e5b6/ollama-0.6.5-py3-none-any.whl", hash = "sha256:0f728db8cfe36eb84e7b0cecdc320033dd6a9ccd4444fd0fdb82fd06c07fca8c", size = 16955, upload-time = "2026-12-03T22:42:46.76Z" },
 ]
 
 [[package]]

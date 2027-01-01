@@ -121,6 +121,8 @@ other than Linux), it reads one at a time, because parallel reads there are slow
 | `ebdx about` | Show version, summary, and where data is stored |
 | `ebdx version` | Print the version |
 
+See the [CLI guide](docs/cli.md) for the full command reference and generated help output.
+
 Global options, which go before the subcommand:
 
 - `-v`, `--verbose` — show informational logs (database opens, index rebuilds)
@@ -172,6 +174,38 @@ not automatically install embedding plugins, choose a model, or download model w
 The recommended local-oriented plugins are `llm-sentence-transformers` for local Hugging
 Face/Sentence Transformers models, `llm-ollama` for a locally running Ollama server,
 `llm-gguf` for a llama.cpp/GGUF path, and `llm-embed-onnx` for ONNX models.
+
+For Ollama, install the optional dependencies with `uv sync --extra ollama` (or install
+the `ollama` extra when installing ebdx with pip). This installs the `llm-ollama` plugin
+and its Ollama client dependency; the Ollama server and model still need to be provisioned
+separately.
+
+For example, with Ollama running locally at its default endpoint, download a local model
+and add a profile to `~/.config/ebdx/profiles.toml`:
+
+```console
+$ ollama pull nomic-embed-text
+```
+
+```toml
+[profiles.ollama]
+model_id = "ollama/nomic-embed-text"
+chunk_size_chars = 1200
+overlap_chars = 120
+batch_size = 32
+query_prefix = ""
+passage_prefix = ""
+```
+
+Use the same database for indexing, embedding, and querying. Indexing selects and stores
+the profile; `embed` can be rerun to resume incomplete work:
+
+```console
+$ ebdx index ~/books --database ~/library-ollama.db --profile ollama
+$ ebdx embed --database ~/library-ollama.db
+$ ebdx search "distributed tracing" --database ~/library-ollama.db --mode semantic
+$ ebdx search "distributed tracing" --database ~/library-ollama.db  # hybrid by default
+```
 
 Offline semantic search depends on selecting a locally operated model or API. You can
 explicitly install/configure a hosted provider and select one of its models for an
