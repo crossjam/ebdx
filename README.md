@@ -121,6 +121,8 @@ other than Linux), it reads one at a time, because parallel reads there are slow
 | `ebdx about` | Show version, summary, and where data is stored |
 | `ebdx version` | Print the version |
 
+See the [CLI guide](docs/cli.md) for the full command reference and generated help output.
+
 Global options, which go before the subcommand:
 
 - `-v`, `--verbose` — show informational logs (database opens, index rebuilds)

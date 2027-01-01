@@ -71,6 +71,15 @@ wheels = [
 ]
 
 [[package]]
+name = "cogapp"
+version = "3.6.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e6/d0/27e6f75da2566cbd1de24def03e035b619a5ab4fc41e9a8dbfa6b5d4f5e0/cogapp-3.6.1.tar.gz", hash = "sha256:e32bc61abe21406bfc1be6559ba97cebcedf99f290742914bd0817b6e3d80bb1", size = 61955, upload-time = "2026-11-15T20:47:14.092Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b4/d8/a95786b38de4c53324b6fc2a3c09cc2c8fd683cdff28abcd47b0b2bcbeda/cogapp-3.6.1-py3-none-any.whl", hash = "sha256:34cf222288b43a1338298a7f5c293c744bf5a1e7ef5f278c0a5ee9bbda6a9b70", size = 32203, upload-time = "2026-11-15T20:47:12.996Z" },
+]
+
+[[package]]
 name = "colorama"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -190,6 +199,7 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "cogapp" },
     { name = "flowmark-rs" },
     { name = "poethepoet" },
     { name = "pytest" },
@@ -204,6 +214,7 @@ ollama = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "cogapp" },
     { name = "flowmark-rs" },
     { name = "poethepoet" },
     { name = "pytest" },
@@ -216,6 +227,7 @@ dev = [
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12" },
     { name = "click", specifier = ">=8.1" },
+    { name = "cogapp", marker = "extra == 'dev'", specifier = ">=3.4.1" },
     { name = "ebooklib", specifier = ">=0.18" },
     { name = "flowmark-rs", marker = "extra == 'dev'", specifier = ">=0.3" },
     { name = "llm", specifier = ">=0.27" },
@@ -236,6 +248,7 @@ provides-extras = ["ollama", "dev"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "cogapp", specifier = ">=3.4.1" },
     { name = "flowmark-rs", specifier = ">=0.3" },
     { name = "poethepoet", specifier = ">=0.26" },
     { name = "pytest", specifier = ">=8.0" },
