@@ -178,6 +178,33 @@ the `ollama` extra when installing ebdx with pip). This installs the `llm-ollama
 and its Ollama client dependency; the Ollama server and model still need to be provisioned
 separately.
 
+For example, with Ollama running locally at its default endpoint, download a local model
+and add a profile to `~/.config/ebdx/profiles.toml`:
+
+```console
+$ ollama pull nomic-embed-text
+```
+
+```toml
+[profiles.ollama]
+model_id = "ollama/nomic-embed-text"
+chunk_size_chars = 1200
+overlap_chars = 120
+batch_size = 32
+query_prefix = ""
+passage_prefix = ""
+```
+
+Use the same database for indexing, embedding, and querying. Indexing selects and stores
+the profile; `embed` can be rerun to resume incomplete work:
+
+```console
+$ ebdx index ~/books --database ~/library-ollama.db --profile ollama
+$ ebdx embed --database ~/library-ollama.db
+$ ebdx search "distributed tracing" --database ~/library-ollama.db --mode semantic
+$ ebdx search "distributed tracing" --database ~/library-ollama.db  # hybrid by default
+```
+
 Offline semantic search depends on selecting a locally operated model or API. You can
 explicitly install/configure a hosted provider and select one of its models for an
 experiment; when you do, that provider receives passage and query text. The model ID in
