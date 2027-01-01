@@ -17,6 +17,17 @@ def search_passages(db, query: str, *, mode: str = "hybrid", limit: int = 20, ft
         mode = "metadata"
     if mode not in {"hybrid", "text", "semantic", "metadata"}:
         raise ValueError(f"unknown search mode: {mode}")
+    tables = set(db.table_names())
+    has_passages = {"passages", "passages_fts"}.issubset(tables)
+    if not has_passages:
+        if mode == "semantic":
+            raise RuntimeError(
+                "This database has no passage index. Run index before semantic search."
+            )
+        if mode in {"hybrid", "metadata"}:
+            return _metadata_records(search_books(db, query, limit=limit, fts=fts))
+        return []
+
     ranked: dict[int, dict] = {}
     signals: dict[int, list[tuple[str, int]]] = defaultdict(list)
     candidate_limit = limit or 1_000_000
@@ -36,12 +47,19 @@ def search_passages(db, query: str, *, mode: str = "hybrid", limit: int = 20, ft
             ).fetchall()
             add_passages([row[0] for row in rows], "text")
 
-    profile = active_profile(db)
+    profile = None
     semantic_error = None
     if mode in {"hybrid", "semantic"}:
-        if profile is None:
+        if "embedding_profile" not in tables or "passage_embeddings" not in tables:
             semantic_error = "No active embedding profile. Run index --profile NAME, then embed."
         else:
+            try:
+                profile = active_profile(db)
+            except ValueError as error:
+                semantic_error = str(error)
+        if profile is None and semantic_error is None:
+            semantic_error = "No active embedding profile. Run index --profile NAME, then embed."
+        if profile is not None:
             try:
                 semantic = semantic_passages(db, profile, query, candidate_limit)
                 add_passages([passage_id for passage_id, _ in semantic], "semantic")
@@ -57,7 +75,7 @@ def search_passages(db, query: str, *, mode: str = "hybrid", limit: int = 20, ft
         file_missing_expr = "f.missing_since IS NOT NULL" if marked else "0"
         row = db.execute(
             "SELECT p.id, p.book_id, p.chapter_title, p.source, p.text, b.title, b.author, "
-            f"b.series, b.series_index, f.path, {file_missing_expr}, "
+            f"b.description, b.series, b.series_index, f.path, {file_missing_expr}, "
             f"(SELECT json_group_array(json_array(path, {missing_expr})) "
             "FROM book_files WHERE book_id=b.id) "
             "FROM passages p JOIN books b ON b.id=p.book_id "
@@ -67,7 +85,7 @@ def search_passages(db, query: str, *, mode: str = "hybrid", limit: int = 20, ft
         ).fetchone()
         if not row:
             continue
-        paths = sorted(json.loads(row[11] or "[]"))
+        paths = sorted(json.loads(row[12] or "[]"))
         present_paths = [path for path, is_missing in paths if not is_missing]
         missing_paths = [path for path, is_missing in paths if is_missing]
         rank_score = sum(1 / (60 + rank) for _, rank in signals[passage_id])
@@ -81,9 +99,10 @@ def search_passages(db, query: str, *, mode: str = "hybrid", limit: int = 20, ft
             "passage_id": row[0],
             "title": row[5],
             "author": row[6],
-            "series": row[7],
-            "series_index": row[8],
-            "path": row[9],
+            "description": row[7],
+            "series": row[8],
+            "series_index": row[9],
+            "path": row[10],
             "paths": [path for path, _ in paths],
             "missing": not present_paths,
             "missing_paths": missing_paths,
@@ -104,51 +123,95 @@ def search_passages(db, query: str, *, mode: str = "hybrid", limit: int = 20, ft
                     if "metadata" not in record["match_type"].split("+"):
                         record["match_type"] += "+metadata"
                 continue
-            book["passage_id"] = None
-            book["chapter_title"] = ""
-            book["source"] = ""
-            book["excerpt"] = ""
-            book["score"] = 1 / (60 + book_rank)
-            book["match_type"] = "metadata"
-            records[-book["id"]] = book
+            records[-book["id"]] = _metadata_record(book, book_rank)
 
     results = sorted(records.values(), key=lambda item: item["score"], reverse=True)
     return results[:limit] if limit else results
 
 
+def _metadata_record(book: dict, rank: int) -> dict:
+    """Add passage-search fields to one metadata-only result."""
+    return {
+        **book,
+        "passage_id": None,
+        "chapter_title": "",
+        "source": "",
+        "excerpt": "",
+        "score": 1 / (60 + rank),
+        "match_type": "metadata",
+    }
+
+
+def _metadata_records(books: list[dict]) -> list[dict]:
+    return [_metadata_record(book, rank) for rank, book in enumerate(books, 1)]
+
+
 def count_passage_results(db, query: str, *, mode: str = "hybrid", fts: bool = False) -> int:
-    """Return a conservative count for structured-result pagination notices."""
+    """Return the number of unique passage and metadata records that can match."""
     if fts:
         mode = "metadata"
     if mode == "metadata":
         return count_search_books(db, query, fts=fts)
+    tables = set(db.table_names())
+    has_passages = {"passages", "passages_fts"}.issubset(tables)
+    if not has_passages:
+        if mode == "semantic":
+            raise RuntimeError(
+                "This database has no passage index. Run index before semantic search."
+            )
+        return count_search_books(db, query, fts=fts) if mode == "hybrid" else 0
+
     expression = resolve_query(query, fts=fts)
-    passage_count = (
-        db.execute(
-            "SELECT count(*) FROM passages_fts WHERE passages_fts MATCH ?", (expression,)
-        ).fetchone()[0]
-        if expression and mode in {"text", "hybrid"}
-        else 0
+    passage_ids: set[int] = set()
+    present_file_clause = (
+        " AND f.missing_since IS NULL"
+        if "missing_since" in db["book_files"].columns_dict
+        else ""
     )
-    semantic_count = 0
+    has_present_file = (
+        "EXISTS (SELECT 1 FROM book_files f WHERE f.book_id=p.book_id"
+        f"{present_file_clause})"
+    )
+    if expression and mode in {"text", "hybrid"}:
+        passage_ids.update(
+            row[0]
+            for row in db.execute(
+                "SELECT p.id FROM passages_fts JOIN passages p ON p.id=passages_fts.rowid "
+                f"WHERE passages_fts MATCH ? AND {has_present_file}",
+                (expression,),
+            ).fetchall()
+        )
+
+    profile = None
     if mode in {"hybrid", "semantic"}:
-        semantic_count = db.execute(
-            "SELECT count(*) FROM passage_embeddings e JOIN embedding_profile p "
-            "ON p.id=1 AND p.fingerprint=e.profile_fingerprint WHERE e.status='complete'"
-        ).fetchone()[0]
-    metadata = search_books(db, query, limit=0, fts=fts) if mode == "hybrid" else []
-    overlap = 0
-    if metadata and passage_count:
-        expression = resolve_query(query, fts=fts)
-        metadata_ids = {book["id"] for book in metadata}
+        if {"embedding_profile", "passage_embeddings"}.issubset(tables):
+            try:
+                profile = active_profile(db)
+            except ValueError:
+                profile = None
+        if profile is not None:
+            passage_ids.update(
+                row[0]
+                for row in db.execute(
+                    "SELECT DISTINCT e.passage_id FROM passage_embeddings e "
+                    "JOIN passages p ON p.id=e.passage_id WHERE e.status='complete' "
+                    f"AND e.profile_fingerprint=? AND {has_present_file}",
+                    (profile.fingerprint,),
+                ).fetchall()
+            )
+        elif mode == "semantic":
+            raise RuntimeError("No active embedding profile. Run index --profile NAME, then embed.")
+
+    passage_book_ids = set()
+    if passage_ids:
+        placeholders = ",".join("?" for _ in passage_ids)
         passage_book_ids = {
             row[0]
             for row in db.execute(
-                "SELECT DISTINCT p.book_id FROM passages_fts "
-                "JOIN passages p ON p.id=passages_fts.rowid "
-                "WHERE passages_fts MATCH ?",
-                (expression,),
+                f"SELECT DISTINCT book_id FROM passages WHERE id IN ({placeholders})",
+                tuple(passage_ids),
             ).fetchall()
         }
-        overlap = len(metadata_ids & passage_book_ids)
-    return passage_count + semantic_count + len(metadata) - overlap
+    metadata = search_books(db, query, limit=0, fts=fts) if mode == "hybrid" else []
+    metadata_ids = {book["id"] for book in metadata}
+    return len(passage_ids) + len(metadata_ids - passage_book_ids)

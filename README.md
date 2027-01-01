@@ -234,7 +234,7 @@ Explicit `--safe-csv` or `--no-safe-csv` goes before the command, requires
 | Command | Record fields |
 | --- | --- |
 | `discover` | `filename`, `parent`, full resolved `path` |
-| `search` | `id`, `passage_id`, `title`, `author`, `series`, `series_index`, `path`, `description`, `paths`, `missing`, `missing_paths`, `chapter_title`, `excerpt`, `source`, `score`, `match_type` |
+| `search` | `id`, `passage_id`, `title`, `author`, `series`, `series_index`, `path`, `description`, `chapter_title`, `excerpt`, `source`, `score`, `match_type`, `paths`, `missing`, `missing_paths` |
 | `index` | `total`, `indexed`, `updated`, `skipped`, `failed`, `missing`, `restored`, `dry_run`, `passages_updated`, `passages_skipped`, `passages_failed` |
 | `schema` | `name`, `type`, `sql` |
 | `about` | `version`, `summary`, `repository`, `data_directory`, `database` |

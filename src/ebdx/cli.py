@@ -736,7 +736,7 @@ def _path_note(row: dict) -> str:
     type=click.Choice(["hybrid", "text", "semantic", "metadata"]),
     default="hybrid",
     show_default=True,
-    help="Retrieval method; hybrid combines metadata, passage text, and local vectors",
+    help="Retrieval method; --fts expressions are supported only with metadata mode",
 )
 @click.pass_context
 def search(ctx: click.Context, query: str, database, limit: int, fts: bool, mode: str):
@@ -782,6 +782,13 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool, mode
         raise click.Abort()
 
     db = _open_database(database, read_only=dry_run)
+
+    if (
+        fts
+        and mode != "metadata"
+        and ctx.get_parameter_source("mode") != click.core.ParameterSource.DEFAULT
+    ):
+        raise click.UsageError("--fts expressions apply only to --mode metadata")
 
     # A real search opens the database before it looks at the query, so an
     # unreadable file is reported ahead of an unparseable query. A read-only
