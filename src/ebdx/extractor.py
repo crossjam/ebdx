@@ -6,15 +6,27 @@ Extracts metadata from .epub files using ebooklib.
 
 import html
 import math
+import posixpath
 import re
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
+from urllib.parse import unquote
+from xml.etree import ElementTree
+from zipfile import BadZipFile, ZipFile
 
 from loguru import logger
 
 if TYPE_CHECKING:
     from ebooklib.epub import EpubBook
+
+
+class EpubSection(NamedTuple):
+    """Readable text for one EPUB spine document."""
+
+    source: str
+    title: str
+    text: str
 
 
 # The version of the metadata read from each book. Raise it whenever extraction
@@ -110,6 +122,114 @@ def _strip_tags(value: str) -> str:
         tag.insert_before(" ")
         tag.insert_after(" ")
     return soup.get_text()
+
+
+def _local_name(tag: str) -> str:
+    """Return the local part of an XML tag, with or without a namespace."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _package_path(archive: ZipFile) -> str:
+    """Return the package document path named by an EPUB container."""
+    container = ElementTree.fromstring(archive.read("META-INF/container.xml"))
+    for element in container.iter():
+        if _local_name(element.tag) == "rootfile" and element.get("full-path"):
+            return unquote(element.get("full-path", ""))
+    raise ValueError("EPUB container has no package document")
+
+
+def _spine_documents(archive: ZipFile) -> list[tuple[str, str]]:
+    """Return readable HTML document paths and manifest labels in spine order."""
+    package_path = _package_path(archive)
+    package = ElementTree.fromstring(archive.read(package_path))
+    package_dir = posixpath.dirname(package_path)
+
+    manifest: dict[str, tuple[str, str]] = {}
+    spine = None
+    for element in package:
+        name = _local_name(element.tag)
+        if name == "manifest":
+            for item in element:
+                if _local_name(item.tag) != "item":
+                    continue
+                item_id = item.get("id")
+                href = item.get("href")
+                if not item_id or not href:
+                    continue
+                label = item.get("title", "")
+                media_type = item.get("media-type", "").lower()
+                properties = item.get("properties", "").split()
+                if media_type in {"application/xhtml+xml", "text/html"} and "nav" not in properties:
+                    source = posixpath.normpath(
+                        posixpath.join(package_dir, unquote(href.split("#", 1)[0]))
+                    )
+                    manifest[item_id] = (source, label)
+        elif name == "spine":
+            spine = element
+
+    if spine is None:
+        return []
+
+    documents = []
+    for itemref in spine:
+        if _local_name(itemref.tag) != "itemref" or itemref.get("linear", "yes").lower() == "no":
+            continue
+        item = manifest.get(itemref.get("idref", ""))
+        if item and item[0] in archive.namelist():
+            documents.append(item)
+    return documents
+
+
+def _section_text(content: bytes) -> tuple[str, str]:
+    """Return a chapter title and readable, paragraph-separated text."""
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(content, "html.parser")
+    for tag in soup(("script", "style", "nav", "svg")):
+        tag.decompose()
+
+    title = ""
+    heading = soup.find(("h1", "h2", "h3"))
+    if heading is not None:
+        title = " ".join(heading.get_text(" ", strip=True).split())
+    if not title and soup.title is not None:
+        title = " ".join(soup.title.get_text(" ", strip=True).split())
+    if soup.head is not None:
+        soup.head.decompose()
+
+    for tag in soup.find_all(_BLOCK_TAGS):
+        tag.insert_before("\n")
+        tag.insert_after("\n")
+    raw_text = soup.get_text(" ", strip=True)
+    paragraphs = [" ".join(line.split()) for line in raw_text.splitlines()]
+    text = "\n\n".join(paragraph for paragraph in paragraphs if paragraph)
+    return title, text
+
+
+def extract_sections(epub_path: Path) -> list[EpubSection] | None:
+    """Extract readable HTML sections from an EPUB in spine order.
+
+    A missing or malformed EPUB returns ``None``. Missing or damaged spine
+    documents are skipped, leaving the readable sections available to index.
+    The metadata-only extractor remains independent of chapter health.
+    """
+    try:
+        with ZipFile(epub_path) as archive:
+            sections = []
+            for source, manifest_title in _spine_documents(archive):
+                try:
+                    title, text = _section_text(archive.read(source))
+                except Exception as error:
+                    logger.warning(
+                        f"Failed to extract EPUB section {source} from {epub_path}: {error}"
+                    )
+                    continue
+                if text:
+                    sections.append(EpubSection(source, title or manifest_title, text))
+            return sections
+    except (OSError, BadZipFile, KeyError, ElementTree.ParseError, ValueError) as error:
+        logger.warning(f"Failed to extract EPUB text from {epub_path}: {error}")
+        return None
 
 
 def extract_metadata(epub_path: Path) -> dict | None:

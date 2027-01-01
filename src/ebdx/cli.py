@@ -5,6 +5,7 @@ Provides a Click-based command-line interface with discover, index, and search
 commands for managing an EPUB metadata index.
 """
 
+import json
 import sqlite3
 from importlib.metadata import metadata as get_metadata
 from importlib.metadata import version as get_version
@@ -37,12 +38,18 @@ class ResultConsole(Console):
 console = ResultConsole()
 SEARCH_FIELDS = (
     "id",
+    "passage_id",
     "title",
     "author",
     "series",
     "series_index",
     "path",
     "description",
+    "chapter_title",
+    "excerpt",
+    "source",
+    "score",
+    "match_type",
     "paths",
     "missing",
     "missing_paths",
@@ -60,6 +67,9 @@ INDEX_FIELDS = (
     "missing",
     "restored",
     "dry_run",
+    "passages_updated",
+    "passages_skipped",
+    "passages_failed",
 )
 
 
@@ -525,8 +535,14 @@ def discover(ctx: click.Context, paths: tuple[Path, ...], limit: int):
     is_flag=True,
     help="Read and hash the whole of every file, to find changes the quick check cannot",
 )
+@click.option(
+    "--profile",
+    help="Named embedding profile from the app config profiles.toml",
+)
 @click.pass_context
-def index(ctx: click.Context, root: Path, database, jobs: int | None, full: bool):
+def index(
+    ctx: click.Context, root: Path, database, jobs: int | None, full: bool, profile: str | None
+):
     """Index metadata from EPUB files in the specified directory.
 
     Recursively scans ROOT for .epub files, extracts their metadata,
@@ -566,7 +582,55 @@ def index(ctx: click.Context, root: Path, database, jobs: int | None, full: bool
     console.print(f"[cyan]Database:[/cyan] {database}")
 
     db = _open_database(database)
-    stats = scan_and_index(root, db, console, show_progress=show_progress, jobs=jobs, full=full)
+    chunk_size_chars = 1200
+    overlap_chars = 120
+    resolved_profile = None
+    if profile:
+        from dataclasses import asdict
+
+        from ebdx.profiles import load_profile
+
+        try:
+            resolved_profile = load_profile(profile)
+        except ValueError as error:
+            raise click.ClickException(str(error)) from error
+        chunk_size_chars = resolved_profile.chunk_size_chars
+        overlap_chars = resolved_profile.overlap_chars
+        db.execute(
+            "INSERT INTO embedding_profile(id, name, model_id, "
+            "settings_json, fingerprint, updated_at) "
+            "VALUES (1, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+            "ON CONFLICT(id) DO UPDATE SET name=excluded.name, model_id=excluded.model_id, "
+            "settings_json=excluded.settings_json, fingerprint=excluded.fingerprint, "
+            "updated_at=excluded.updated_at",
+            (
+                resolved_profile.name,
+                resolved_profile.model_id,
+                json.dumps(asdict(resolved_profile), sort_keys=True),
+                resolved_profile.fingerprint,
+            ),
+        )
+    else:
+        from ebdx.profiles import active_profile
+
+        try:
+            resolved_profile = active_profile(db)
+        except ValueError as error:
+            raise click.ClickException(str(error)) from error
+    if resolved_profile:
+        chunk_size_chars = resolved_profile.chunk_size_chars
+        overlap_chars = resolved_profile.overlap_chars
+    stats = scan_and_index(
+        root,
+        db,
+        console,
+        show_progress=show_progress,
+        jobs=jobs,
+        full=full,
+        chunk_size_chars=chunk_size_chars,
+        overlap_chars=overlap_chars,
+        include_passage_stats=True,
+    )
 
     if output_format() != "table":
         emit([{**stats, "dry_run": False}], INDEX_FIELDS, single=True)
@@ -588,6 +652,53 @@ def index(ctx: click.Context, root: Path, database, jobs: int | None, full: bool
     summary.add_row("Newly missing", str(stats["missing"]))
     summary.add_row("Restored", str(stats["restored"]))
     console.print(summary)
+    passage_summary = Table(title="Passage Indexing")
+    passage_summary.add_column("Metric", style="cyan")
+    passage_summary.add_column("Count", style="magenta", justify="right")
+    passage_summary.add_row("Indexed", str(stats.get("passages_updated", 0)))
+    passage_summary.add_row("Unchanged", str(stats.get("passages_skipped", 0)))
+    passage_summary.add_row("Failed", str(stats.get("passages_failed", 0)))
+    console.print(passage_summary)
+
+
+@cli.command()
+@click.option(
+    "--database",
+    "-d",
+    type=click.Path(file_okay=True, dir_okay=False),
+    default=None,
+    help="Database path (default: XDG data directory)",
+)
+@click.pass_context
+def embed(ctx: click.Context, database):
+    """Generate or resume embeddings for passages in the active profile."""
+    from ebdx.embedding import embed_pending
+    from ebdx.profiles import active_profile
+
+    given = database is not None
+    database = database or get_default_db_path()
+    if not Path(database).exists():
+        report_missing_database(database, given=given)
+        raise click.Abort()
+    db = _open_database(database, read_only=_is_dry_run(ctx))
+    try:
+        profile = active_profile(db)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+    if profile is None:
+        raise click.ClickException("No active embedding profile. Run index --profile NAME first.")
+    if _is_dry_run(ctx):
+        raise click.ClickException("embed cannot run with --dry-run because it writes vectors.")
+    try:
+        stats = embed_pending(db, profile)
+    except RuntimeError as error:
+        raise click.ClickException(str(error)) from error
+    if output_format() != "table":
+        emit([stats], ("pending", "complete", "failed"), single=True)
+    else:
+        _summary_table(
+            "Embedding Summary", [(key.title(), str(value)) for key, value in stats.items()]
+        )
 
 
 def _path_note(row: dict) -> str:
@@ -620,9 +731,16 @@ def _path_note(row: dict) -> str:
     is_flag=True,
     help="Read QUERY as an FTS5 expression instead of literal text",
 )
+@click.option(
+    "--mode",
+    type=click.Choice(["hybrid", "text", "semantic", "metadata"]),
+    default="hybrid",
+    show_default=True,
+    help="Retrieval method; --fts expressions are supported only with metadata mode",
+)
 @click.pass_context
-def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
-    """Search for indexed eBooks using full-text search.
+def search(ctx: click.Context, query: str, database, limit: int, fts: bool, mode: str):
+    """Search indexed EPUB metadata and passages.
 
     Searches across title, all authors, series, tags, and description using
     SQLite FTS5.
@@ -644,7 +762,8 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
         ebdx search --fts "title:Dune NOT series:Chronicles"
         ebdx search --fts "publisher:reilly AND kubernetes"
     """
-    from ebdx.db import InvalidQueryError, count_search_books, search_books, validate_query
+    from ebdx.db import InvalidQueryError, validate_query
+    from ebdx.search import count_passage_results, search_passages
 
     given = database is not None
     if not given:
@@ -663,6 +782,13 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
         raise click.Abort()
 
     db = _open_database(database, read_only=dry_run)
+
+    if (
+        fts
+        and mode != "metadata"
+        and ctx.get_parameter_source("mode") != click.core.ParameterSource.DEFAULT
+    ):
+        raise click.UsageError("--fts expressions apply only to --mode metadata")
 
     # A real search opens the database before it looks at the query, so an
     # unreadable file is reported ahead of an unparseable query. A read-only
@@ -699,8 +825,10 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
             return
         repairable = _inspect(database, would_repair_search, db)
     try:
-        results = search_books(db, query, limit=limit, fts=fts)
-        total = count_search_books(db, query, fts=fts)
+        results = search_passages(db, query, mode=mode, limit=limit, fts=fts)
+        total = count_passage_results(db, query, mode=mode, fts=fts)
+    except RuntimeError as error:
+        raise click.ClickException(str(error)) from error
     except InvalidQueryError as e:  # pragma: no cover - settled above
         _abort_invalid_query(e)
     except sqlite3.DatabaseError as e:
@@ -744,16 +872,37 @@ def search(ctx: click.Context, query: str, database, limit: int, fts: bool):
     table.add_column("Series", style="green")
     table.add_column("Index", style="yellow")
     table.add_column("Path", style="blue")
+    table.add_column("Chapter", style="bright_blue")
+    table.add_column("Excerpt", style="white", max_width=72, overflow="ellipsis")
 
+    grouped_results = []
+    book_order = []
+    by_book = {}
     for row in results:
+        book_id = row["id"]
+        if book_id not in by_book:
+            by_book[book_id] = []
+            book_order.append(book_id)
+        by_book[book_id].append(row)
+    for book_id in book_order:
+        grouped_results.extend(by_book[book_id])
+
+    previous_book = None
+    for row in grouped_results:
+        first_for_book = row["id"] != previous_book
+        if first_for_book and previous_book is not None:
+            table.add_section()
         series_index = row.get("series_index")
         table.add_row(
-            row["title"],
-            row["author"],
-            row.get("series") or "",
-            "" if series_index is None else str(series_index),
-            row["path"] + _path_note(row),
+            row["title"] if first_for_book else "",
+            row["author"] if first_for_book else "",
+            (row.get("series") or "") if first_for_book else "",
+            ("" if series_index is None else str(series_index)) if first_for_book else "",
+            (row["path"] + _path_note(row)) if first_for_book else "",
+            row.get("chapter_title", ""),
+            row.get("excerpt", ""),
         )
+        previous_book = row["id"]
 
     console.print(table)
 

@@ -1,17 +1,17 @@
 # ebdx
 
-Index the metadata of an EPUB library into a SQLite database and search it full text.
+Index EPUB metadata and readable text into a SQLite database, then search passages with
+full-text and local semantic retrieval.
 
 `ebdx` walks a directory of `.epub` files, reads the Dublin Core metadata out of each
-one, and stores it in SQLite with an FTS5 index over title, authors, series, tags,
-description, and publisher.
+one, and stores it in SQLite with FTS5 indexes over metadata and chapter passages.
 Books are identified by their contents, so copies of a file are one book, and re-running
 `index` after moving files updates books in place rather than piling up duplicates.
 
 ## Requirements
 
-Python 3.13 or newer.
-No services, no configuration file — just a SQLite file.
+Python 3.13 or newer. Text extraction and full-text search work offline without a model.
+Semantic search is local-first and uses the embedding provider selected in a profile.
 
 ## Install
 
@@ -31,7 +31,8 @@ $ uv run ebdx --help
 
 ## Quick start
 
-Index a library, then search it:
+Index a library, then search it. The default hybrid search combines metadata and passage
+text with semantic ranking when embeddings are available:
 
 ```console
 $ ebdx index ~/books
@@ -112,8 +113,9 @@ other than Linux), it reads one at a time, because parallel reads there are slow
 | Command | What it does |
 | --- | --- |
 | `ebdx discover [PATHS...]` | List the `.epub` files under one or more paths, without touching a database |
-| `ebdx index ROOT` | Scan `ROOT` recursively, extract metadata, and store it |
-| `ebdx search QUERY` | Full-text search over indexed metadata (literal text; `--fts` for FTS5 syntax) |
+| `ebdx index ROOT [--profile NAME]` | Scan `ROOT`, extract metadata and chapter passages, optionally select an embedding profile |
+| `ebdx embed` | Generate or resume embeddings for passages in the active profile |
+| `ebdx search QUERY [--mode hybrid\|text\|semantic\|metadata]` | Search passage text and metadata; hybrid is the default |
 | `ebdx schema` | Print the tables, indexes, and triggers in the database |
 | `ebdx sql COMMAND` | Run a read-only sqlite-utils inspection command against the database |
 | `ebdx about` | Show version, summary, and where data is stored |
@@ -143,6 +145,62 @@ The same limit applies in every format.
 Truncated tables report how many rows are shown and the total found.
 `search` also takes `--fts`/`--raw`, which reads the query as an FTS5 expression instead
 of literal text ([search](#search)).
+
+## Passage and semantic search
+
+Normal indexing extracts readable text in EPUB spine order and stores passages with their
+chapter title and source document. The default chunk size is 1,200 characters with 120
+characters of overlap. An unchanged EPUB is skipped after its passage index is current.
+Text search works without an embedding profile or model.
+
+Named embedding profiles live in the app config directory at
+`~/.config/ebdx/profiles.toml` on Linux (the platform's standard config directory is used
+on other systems). For example:
+
+```toml
+[profiles.local]
+model_id = "sentence-transformers/all-MiniLM-L6-v2"
+chunk_size_chars = 1200
+overlap_chars = 120
+batch_size = 32
+query_prefix = ""
+passage_prefix = ""
+```
+
+Install the matching `llm` embedding plugin and provision its model separately. ebdx does
+not automatically install embedding plugins, choose a model, or download model weights.
+The recommended local-oriented plugins are `llm-sentence-transformers` for local Hugging
+Face/Sentence Transformers models, `llm-ollama` for a locally running Ollama server,
+`llm-gguf` for a llama.cpp/GGUF path, and `llm-embed-onnx` for ONNX models.
+
+Offline semantic search depends on selecting a locally operated model or API. You can
+explicitly install/configure a hosted provider and select one of its models for an
+experiment; when you do, that provider receives passage and query text. The model ID in
+the profile determines which provider `llm` uses.
+
+Select a profile while indexing, then run embedding as a separate resumable operation:
+
+```console
+$ ebdx index ~/books --profile local
+$ ebdx embed
+$ ebdx search "space elevator"                 # hybrid by default
+$ ebdx search "space elevator" --mode text
+$ ebdx search "space elevator" --mode semantic
+$ ebdx search "space elevator" --mode metadata
+```
+
+Profiles are resolved from TOML when selected and snapshotted in each database. One
+database has one active profile; separate databases can use different profiles. Changing
+only the model keeps existing passages and schedules their vectors for regeneration.
+Changing chunk size or overlap rebuilds passage boundaries and makes their vectors pending.
+Embedding batches commit independently, so rerunning `ebdx embed` skips completed passages
+and retries failures. Hybrid search keeps returning lexical matches when vectors are
+incomplete or the selected model provider is unavailable. Semantic-only search reports
+that condition.
+
+Structured search results include `passage_id`, `chapter_title`, `excerpt`, `source`,
+`score`, and `match_type`. Each matching passage is a separate record; metadata-only hits
+have a null `passage_id`.
 
 ### Structured output
 
@@ -176,8 +234,8 @@ Explicit `--safe-csv` or `--no-safe-csv` goes before the command, requires
 | Command | Record fields |
 | --- | --- |
 | `discover` | `filename`, `parent`, full resolved `path` |
-| `search` | `id`, `title`, `author`, `series`, `series_index`, `path`, `description`, `paths`, `missing`, `missing_paths` |
-| `index` | `total`, `indexed`, `updated`, `skipped`, `failed`, `missing`, `restored`, `dry_run` |
+| `search` | `id`, `passage_id`, `title`, `author`, `series`, `series_index`, `path`, `description`, `chapter_title`, `excerpt`, `source`, `score`, `match_type`, `paths`, `missing`, `missing_paths` |
+| `index` | `total`, `indexed`, `updated`, `skipped`, `failed`, `missing`, `restored`, `dry_run`, `passages_updated`, `passages_skipped`, `passages_failed` |
 | `schema` | `name`, `type`, `sql` |
 | `about` | `version`, `summary`, `repository`, `data_directory`, `database` |
 | `version` | `version` |
