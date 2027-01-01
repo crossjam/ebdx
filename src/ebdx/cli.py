@@ -45,14 +45,14 @@ SEARCH_FIELDS = (
     "series_index",
     "path",
     "description",
-    "paths",
-    "missing",
-    "missing_paths",
     "chapter_title",
     "excerpt",
     "source",
     "score",
     "match_type",
+    "paths",
+    "missing",
+    "missing_paths",
 )
 DISCOVERY_FIELDS = ("filename", "parent", "path")
 SCHEMA_FIELDS = ("name", "type", "sql")
@@ -629,6 +629,7 @@ def index(
         full=full,
         chunk_size_chars=chunk_size_chars,
         overlap_chars=overlap_chars,
+        include_passage_stats=True,
     )
 
     if output_format() != "table":
@@ -650,10 +651,14 @@ def index(
     summary.add_row("Failed", str(stats["failed"]))
     summary.add_row("Newly missing", str(stats["missing"]))
     summary.add_row("Restored", str(stats["restored"]))
-    summary.add_row("Passages indexed", str(stats.get("passages_updated", 0)))
-    summary.add_row("Passages unchanged", str(stats.get("passages_skipped", 0)))
-    summary.add_row("Passage failures", str(stats.get("passages_failed", 0)))
     console.print(summary)
+    passage_summary = Table(title="Passage Indexing")
+    passage_summary.add_column("Metric", style="cyan")
+    passage_summary.add_column("Count", style="magenta", justify="right")
+    passage_summary.add_row("Indexed", str(stats.get("passages_updated", 0)))
+    passage_summary.add_row("Unchanged", str(stats.get("passages_skipped", 0)))
+    passage_summary.add_row("Failed", str(stats.get("passages_failed", 0)))
+    console.print(passage_summary)
 
 
 @cli.command()

@@ -101,6 +101,8 @@ def index_passages(
     overlap_chars: int = DEFAULT_OVERLAP_CHARS,
 ) -> dict[str, int]:
     """Refresh stale passage text for books held by EPUBs under ``root``."""
+    if not {"passages", "passage_state", "book_files"}.issubset(db.table_names()):
+        return {"passages_updated": 0, "passages_skipped": 0, "passages_failed": 0}
     settings_fingerprint = chunk_settings_fingerprint(chunk_size_chars, overlap_chars)
     current: dict[int, tuple[int, int, str, str]] = {
         book_id: (version, chunker, settings_fingerprint, file_fingerprint)
